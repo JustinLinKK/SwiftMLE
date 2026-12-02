@@ -6,14 +6,20 @@ Supports:
 - limits execution time
 """
 
+import ctypes
 import logging
+import json
 import os
 import queue
 import signal
+import stat
+import subprocess
 import sys
+import threading
 import time
 import traceback
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from multiprocessing import Process, Queue, Lock
 from pathlib import Path
 
@@ -123,7 +129,10 @@ class Interpreter:
         self.format_tb_ipython = format_tb_ipython
         
         # self.process: Process = None  # type: ignore
-        self.max_parallel_run = cfg.agent.search.parallel_search_num if cfg.agent.search.parallel_search_num else max_parallel_run
+        if type(max_parallel_run) is not int or max_parallel_run < 1:
+            raise ValueError("max_parallel_run must be a positive integer")
+        self.max_parallel_run = max_parallel_run
+        self.cfg = cfg
         self.agent_file_name = [f"runfile_{i}.py" for i in range(self.max_parallel_run)]
         self.process: list[Process] = [None] * self.max_parallel_run
         self.current_parallel_run = 0 #
@@ -136,6 +145,22 @@ class Interpreter:
         if self.cpu_number < self.max_parallel_run:
             raise ValueError("The maximum level of parallelism exceeds the number of allocated CPU cores; ensure that each process has at least one CPU core.")
         self.lock = Lock()
+        # ABA GPU 1 is configured for a single CUDA process.  Keep the three
+        # search branches but serialize their candidate executions when this
+        # launch-only switch is enabled; the supplied YAML stays unchanged.
+        self._serialize_gpu_execution = os.environ.get("MLMASTER_SERIAL_GPU_EXECUTION") == "1"
+        self._gpu_execution_lock = threading.Lock()
+        events_file = os.environ.get("MLMASTER_BASELINE_EVENTS_FILE")
+        self._baseline_events_file = Path(events_file) if events_file else None
+        self._trace_lock = threading.Lock()
+        self._host_candidate_isolation = os.environ.get("LIGHTNING_HOST_CANDIDATE_ISOLATION") == "1"
+        if self._host_candidate_isolation:
+            if sys.platform != "linux":
+                raise RuntimeError("host candidate isolation requires Linux")
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE=0
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error))
 
     def check_current_status(self):
         '''
@@ -223,11 +248,29 @@ class Interpreter:
             
             code, id = code_inq.get()
             os.chdir(str(self.working_dir))
-            cpu_number_per_session = int(self.cpu_number / self.max_parallel_run)
-            start_cpu_id_session = self.start_cpu_id + process_id * cpu_number_per_session
-            cpu_set = set()
-            for i in range(start_cpu_id_session,start_cpu_id_session+cpu_number_per_session):
-                cpu_set.add(i)
+            allowed_cpu_ids = sorted(os.sched_getaffinity(0))
+            if not allowed_cpu_ids:
+                raise RuntimeError("No CPUs are available to the candidate process")
+            configured_cpu_ids = list(
+                range(self.start_cpu_id, self.start_cpu_id + self.cpu_number)
+            )
+            selected_cpu_ids = (
+                configured_cpu_ids
+                if set(configured_cpu_ids) <= set(allowed_cpu_ids)
+                else allowed_cpu_ids[: self.cpu_number]
+            )
+            if len(selected_cpu_ids) < self.max_parallel_run:
+                cpu_set = set(selected_cpu_ids)
+            else:
+                cpu_number_per_session = max(
+                    1, len(selected_cpu_ids) // self.max_parallel_run
+                )
+                start_cpu_id_session = process_id * cpu_number_per_session
+                cpu_set = set(
+                    selected_cpu_ids[
+                        start_cpu_id_session : start_cpu_id_session + cpu_number_per_session
+                    ]
+                )
             logger.info(f"has set process_id:{process_id} to use cpu: {cpu_set}")
             pre_code = "import os\nos.sched_setaffinity(0, {cpu_set})\n".format(cpu_set=cpu_set)
             
@@ -274,38 +317,149 @@ class Interpreter:
         )
         self.process[process_id].start()
 
-    def cleanup_session(self,process_id):
-        if process_id == -1 : #clean all process
+    def _cleanup_one(self, pid: int) -> None:
+        proc = self.process[pid]
+        if proc is None:
+            return
+        self.process[pid] = None  # type: ignore
+        try:
+            proc.terminate()
+            proc.join(timeout=2)
+            if proc.exitcode is None:
+                logger.warning("Child process failed to terminate gracefully, killing it..")
+                proc.kill()
+                proc.join()
+            proc.close()
+        except (AttributeError, ValueError, ProcessLookupError, OSError):
+            pass
+
+    def cleanup_session(self, process_id):
+        if process_id == -1:  # clean all process
             for pid in range(self.max_parallel_run):
                 if self.process[pid] is None:
                     return
-                # give the child process a chance to terminate gracefully
-                self.process[pid].terminate()
-                self.process[pid].join(timeout=2)
-                # kill the child process if it's still alive
-                if self.process[pid].exitcode is None:
-                    logger.warning("Child process failed to terminate gracefully, killing it..")
-                    self.process[pid].kill()
-                    self.process[pid].join()
-                # don't wait for gc, clean up immediately
-                self.process[pid].close()
-                self.process[pid] = None  # type: ignore
-        else: #clean given process
-            if self.process[process_id] is None:
-                return
-            # give the child process a chance to terminate gracefully
-            self.process[process_id].terminate()
-            self.process[process_id].join(timeout=2)
-            # kill the child process if it's still alive
-            if self.process[process_id].exitcode is None:
-                logger.warning("Child process failed to terminate gracefully, killing it..")
-                self.process[process_id].kill()
-                self.process[process_id].join()
-            # don't wait for gc, clean up immediately
-            self.process[process_id].close()
-            self.process[process_id] = None  # type: ignore
+                self._cleanup_one(pid)
+        else:  # clean given process
+            self._cleanup_one(process_id)
 
-    def run(self, code: str, id, reset_session=True):
+    def run(self, code: str, id, reset_session=True, *, cancel_requested=None, on_started=None):
+        extra = {"on_started": on_started} if on_started is not None else {}
+        if self._serialize_gpu_execution:
+            with self._gpu_execution_lock:
+                return self._run_traced(code, id, reset_session, cancel_requested=cancel_requested, **extra)
+        return self._run_traced(code, id, reset_session, cancel_requested=cancel_requested, **extra)
+
+    def _write_baseline_event(self, event_type: str, node_id: str, exc_type=None) -> None:
+        record = {
+            "event_type": event_type,
+            "node_id": str(node_id),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if exc_type is not None:
+            record["exc_type"] = exc_type
+        with self._trace_lock, self._baseline_events_file.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, sort_keys=True) + "\n")
+
+    def _run_traced(self, code: str, id, reset_session=True, *, cancel_requested=None, on_started=None):
+        extra = {"on_started": on_started} if on_started is not None else {}
+        if self._baseline_events_file is None:
+            return self._run_unlocked(code, id, reset_session, **({"cancel_requested": cancel_requested} if cancel_requested is not None else {}), **extra)
+        self._write_baseline_event("candidate_started", id)
+        try:
+            result = self._run_unlocked(code, id, reset_session, **({"cancel_requested": cancel_requested} if cancel_requested is not None else {}), **extra)
+        except BaseException as error:
+            self._write_baseline_event("candidate_failed", id, type(error).__name__)
+            raise
+        self._write_baseline_event("candidate_finished", id, result.exc_type)
+        return result
+
+    def _candidate_queue_wait_seconds(self) -> float:
+        """Cover every outstanding search branch when GPU admission is serial."""
+        search_cfg = getattr(getattr(self.cfg, "agent", None), "search", None)
+        max_pending = max(
+            self.max_parallel_run,
+            int(getattr(search_cfg, "parallel_search_num", 0) or 0),
+            int(getattr(search_cfg, "num_drafts", 0) or 0),
+        )
+        return max_pending * self.timeout
+
+    def _run_isolated_candidate(self, code: str, id, *, cancel_requested=None, on_started=None) -> ExecutionResult:
+        """Send generated code to the trusted runner without forking it here."""
+        from localml_scheduler.execution.candidate_runner_service import (
+            archive_candidate_source, prepare_candidate_workspace, submit_candidate,
+        )
+
+        run_root = Path(os.environ["LIGHTNING_CANDIDATE_RUN_ROOT"]).resolve(strict=True)
+        self.working_dir.relative_to(run_root)
+        prepare_candidate_workspace(self.working_dir)
+        with self.lock:
+            try:
+                process_id = self.status_map.index(0)
+            except ValueError as error:
+                raise ValueError("reach max process parallel number") from error
+            self.status_map[process_id] = 1
+            self.current_parallel_run += 1
+        try:
+            runfile_path = self.working_dir / self.agent_file_name[process_id]
+            cpu_number_per_session = max(1, int(self.cpu_number / self.max_parallel_run))
+            allowed_cpu_ids = sorted(os.sched_getaffinity(0))
+            if len(allowed_cpu_ids) < self.cpu_number:
+                raise RuntimeError("fewer allowed CPU cores than the configured candidate allocation")
+            configured_cpu_ids = list(range(self.start_cpu_id, self.start_cpu_id + self.cpu_number))
+            selected_cpu_ids = (configured_cpu_ids if set(configured_cpu_ids) <= set(allowed_cpu_ids)
+                                else allowed_cpu_ids[:self.cpu_number])
+            cpu_start = process_id * cpu_number_per_session
+            cpu_set = set(selected_cpu_ids[cpu_start:cpu_start + cpu_number_per_session])
+            source = (
+                "import os\nos.sched_setaffinity(0, {cpu_set})\n".format(cpu_set=cpu_set)
+                + self.replace_submission_name(code, _id=id)
+            )
+            descriptor = os.open(
+                runfile_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o660
+            )
+            try:
+                with os.fdopen(descriptor, "w") as stream:
+                    stream.write(source)
+                archive_candidate_source(self.working_dir, str(id), source)
+                isolated = submit_candidate(
+                    Path(os.environ["LIGHTNING_CANDIDATE_RUNNER_SOCKET"]),
+                    str(id),
+                    str(runfile_path.relative_to(run_root)),
+                    timeout_seconds=self.timeout,
+                    queue_wait_seconds=self._candidate_queue_wait_seconds(),
+                    **({"cancel_requested": cancel_requested} if cancel_requested is not None else {}),
+                    **({"on_started": on_started} if on_started is not None else {}),
+                )
+            finally:
+                runfile_path.unlink()
+        finally:
+            with self.lock:
+                self.current_parallel_run -= 1
+                self.status_map[process_id] = 0
+
+        output = (isolated.stdout + isolated.stderr).splitlines(keepends=True)
+        if not output:
+            output = [""]
+        if isolated.exit_code != 0 and not isolated.timed_out:
+            cause = " (SIGKILL; possible out-of-memory)" if isolated.exit_code == 137 else ""
+            output.append(f"Candidate container exit code {isolated.exit_code}{cause}.\n")
+        if isolated.timed_out:
+            output.append(
+                f"TimeoutError: Execution exceeded the time limit of {humanize.naturaldelta(self.timeout)}"
+            )
+        else:
+            output.append(
+                f"Execution time: {humanize.naturaldelta(isolated.elapsed_seconds)} seconds "
+                f"(time limit is {humanize.naturaldelta(self.timeout)})."
+            )
+        exc_type = (
+            "CandidateCancelled" if isolated.cancelled else
+            "TimeoutError" if isolated.timed_out else
+            "RuntimeError" if isolated.exit_code != 0 else None
+        )
+        return ExecutionResult(output, isolated.elapsed_seconds, exc_type, {}, [])
+
+    def _run_unlocked(self, code: str, id, reset_session=True, *, cancel_requested=None, on_started=None):
         """
         Execute the provided Python command in a separate process and return its output.
 
@@ -319,13 +473,23 @@ class Interpreter:
         """
         logger.info(f"REPL is executing code (reset_session={reset_session})")
         logger.info(f"Current running process: {self.current_parallel_run}")
+        if self._host_candidate_isolation:
+            if cancel_requested is not None or on_started is not None:
+                raise ValueError("cancellation callback requires the socket runner")
+            if not reset_session:
+                raise ValueError("isolated host candidates require a fresh session")
+            return self._run_host_subprocess_candidate(code, id)
+        if os.environ.get("LIGHTNING_CANDIDATE_RUNNER_SOCKET"):
+            return self._run_isolated_candidate(code, id, **({"cancel_requested": cancel_requested} if cancel_requested is not None else {}), **({"on_started": on_started} if on_started is not None else {}))
+        if cancel_requested is not None or on_started is not None:
+            raise ValueError("cancellation callback requires the socket runner")
         process_id = None 
         # assign process_id
         with self.lock:
-            self.current_parallel_run += 1
             for idx in range(self.max_parallel_run):
                 if self.status_map[idx] == 0:
                     self.status_map[idx] = 1 # signals occupied
+                    self.current_parallel_run += 1
                     process_id = idx
                     logger.info(f"has assigned process_id，process_id is {process_id}")
                     break
@@ -361,9 +525,10 @@ class Interpreter:
             while not self.result_outq[process_id].empty():
                 queue_dump = self.result_outq[process_id].get()
                 logger.error(f"REPL output queue dump: {queue_dump[:1000]}")
-            self.cleanup_session(process_id=process_id) 
-            self.current_parallel_run -= 1 # Although it's a timeout, we still need to clean up the process table
-            self.status_map[process_id] = 0
+            self.cleanup_session(process_id=process_id)
+            with self.lock:
+                self.current_parallel_run -= 1 # Although it's a timeout, we still need to clean up the process table
+                self.status_map[process_id] = 0
             return ExecutionResult(  # Considered as running timeout
                 term_out=[msg, queue_dump],
                 exec_time=0,
@@ -377,6 +542,7 @@ class Interpreter:
         # this flag indicates that the child ahs exceeded the time limit and an interrupt was sent
         # if the child process dies without this flag being set, it's an unexpected termination
         child_in_overtime = False
+        child_force_killed = False
         while True:
             try:
                 # check if the child is done
@@ -394,8 +560,9 @@ class Interpreter:
                         queue_dump = self.result_outq[process_id].get()
                         logger.error(f"REPL output queue dump: {queue_dump[:1000]}")
                     self.cleanup_session(process_id=process_id)
-                    self.current_parallel_run -= 1 # Although it's a timeout, we still need to clean up the process table
-                    self.status_map[process_id] = 0
+                    with self.lock:
+                        self.current_parallel_run -= 1 # Although it's a timeout, we still need to clean up the process table
+                        self.status_map[process_id] = 0
                     return ExecutionResult(
                         term_out=[msg, queue_dump],
                         exec_time=0,
@@ -420,6 +587,7 @@ class Interpreter:
                     if running_time > self.timeout + 60:
                         logger.warning("Child failed to terminate, killing it..")
                         self.cleanup_session(process_id=process_id)
+                        child_force_killed = True
 
                         state = (None, "TimeoutError", {}, [])
                         exec_time = self.timeout
@@ -429,11 +597,22 @@ class Interpreter:
         # read all stdout/stderr from child up to the EOF marker
         # waiting until the queue is empty is not enough since
         # the feeder thread in child might still be adding to the queue
-        while not self.result_outq[process_id].empty() or not output or output[-1] != "<|EOF|>":
-            res = self.result_outq[process_id].get()
-            output.append(res)
-            
-        output.pop()  # remove the EOF marker
+        if child_force_killed:
+            # The killed child cannot send its usual EOF marker. Drain what it
+            # already queued, then return the timeout instead of blocking here.
+            while True:
+                try:
+                    res = self.result_outq[process_id].get(timeout=0.2)
+                except queue.Empty:
+                    break
+                if res == "<|EOF|>":
+                    break
+                output.append(res)
+        else:
+            while not self.result_outq[process_id].empty() or not output or output[-1] != "<|EOF|>":
+                res = self.result_outq[process_id].get()
+                output.append(res)
+            output.pop()  # remove the EOF marker
 
         e_cls_name, exc_info, exc_stack = state[1:]
 
@@ -446,10 +625,89 @@ class Interpreter:
                 f"Execution time: {humanize.naturaldelta(exec_time)} seconds (time limit is {humanize.naturaldelta(self.timeout)})."
             )
         print("execution done",ExecutionResult(output, exec_time, e_cls_name, exc_info, exc_stack))
-        self.current_parallel_run -= 1
-        self.status_map[process_id] = 0
         self.cleanup_session(process_id=process_id) # Clean up the process after running it
+        with self.lock:
+            self.current_parallel_run -= 1
+            self.status_map[process_id] = 0
         return ExecutionResult(output, exec_time, e_cls_name, exc_info, exc_stack)
+
+    def _run_host_subprocess_candidate(self, code: str, id) -> ExecutionResult:
+        """Execute one generated candidate without inheriting controller memory or secrets."""
+        from localml_scheduler.execution.credential_env import (
+            isolated_candidate_identity, without_sensitive_environment,
+        )
+
+        with self.lock:
+            try:
+                process_id = self.status_map.index(0)
+            except ValueError as error:
+                raise ValueError("reach max process parallel number") from error
+            self.status_map[process_id] = 1
+            self.current_parallel_run += 1
+        runfile = self.working_dir / self.agent_file_name[process_id]
+        runfile_created = False
+        try:
+            cpu_number_per_session = max(1, self.cpu_number // self.max_parallel_run)
+            allowed_cpu_ids = sorted(os.sched_getaffinity(0))
+            if len(allowed_cpu_ids) < self.cpu_number:
+                raise RuntimeError("fewer allowed CPU cores than the configured candidate allocation")
+            configured_cpu_ids = list(range(self.start_cpu_id, self.start_cpu_id + self.cpu_number))
+            selected_cpu_ids = (configured_cpu_ids if set(configured_cpu_ids) <= set(allowed_cpu_ids)
+                                else allowed_cpu_ids[:self.cpu_number])
+            cpu_start = process_id * cpu_number_per_session
+            cpu_set = set(selected_cpu_ids[cpu_start:cpu_start + cpu_number_per_session])
+            source = (
+                "import os\nos.sched_setaffinity(0, {cpu_set})\n".format(cpu_set=cpu_set)
+                + self.replace_submission_name(code, _id=id)
+            )
+            candidate_identity = isolated_candidate_identity(os.environ)
+            descriptor = os.open(
+                runfile,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o660 if candidate_identity else 0o600,
+            )
+            runfile_created = True
+            with os.fdopen(descriptor, "w") as stream:
+                stream.write(source)
+            environment = without_sensitive_environment(os.environ)
+            environment["PYTHONUNBUFFERED"] = "1"
+            started = time.monotonic()
+            process = subprocess.Popen(
+                [sys.executable, str(runfile)],
+                cwd=self.working_dir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=environment,
+                start_new_session=True,
+                **candidate_identity,
+            )
+            try:
+                stdout, stderr = process.communicate(timeout=self.timeout)
+                elapsed = time.monotonic() - started
+                exc_type = None if process.returncode == 0 else "RuntimeError"
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                stdout, stderr = process.communicate()
+                elapsed = float(self.timeout)
+                exc_type = "TimeoutError"
+            output = (stdout + stderr).splitlines(keepends=True)
+            if exc_type == "TimeoutError":
+                output.append(
+                    f"TimeoutError: Execution exceeded the time limit of {humanize.naturaldelta(self.timeout)}"
+                )
+            else:
+                output.append(
+                    f"Execution time: {humanize.naturaldelta(elapsed)} seconds "
+                    f"(time limit is {humanize.naturaldelta(self.timeout)})."
+                )
+            return ExecutionResult(output, elapsed, exc_type, {}, [])
+        finally:
+            if runfile_created:
+                runfile.unlink(missing_ok=True)
+            with self.lock:
+                self.current_parallel_run -= 1
+                self.status_map[process_id] = 0
 
 if __name__ == "__main__":
     cfg = SimpleNamespace()

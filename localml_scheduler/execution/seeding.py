@@ -1,0 +1,23 @@
+"""Optional-library seed setup for standalone scheduler workers."""
+
+from __future__ import annotations
+
+import random
+
+
+def set_global_seed(seed: int) -> None:
+    random.seed(seed)
+    try:
+        import numpy as np
+
+        np.random.seed(seed)
+    except (ImportError, ValueError):
+        pass
+    try:
+        import torch
+
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+    except ImportError:
+        pass

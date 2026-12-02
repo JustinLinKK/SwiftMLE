@@ -87,7 +87,7 @@ _PROFILES: dict[str, dict] = {
 _THINKING_EXTRA_BODY: dict[str, dict] = {
     "qwen":     {"enable_thinking": True},
     "kimi":     {},                          # Kimi enables thinking by default
-    "deepseek": {"thinking": {"type": "enabled"}, "reasoning_effort": "high"},
+    "deepseek": {"thinking": {"type": "enabled"}, "reasoning_effort": "medium"},
     "gpt":      {},
     # Claude Opus 4.6/4.7 + Sonnet 4.6: adaptive thinking is the recommended
     # mode (required on Opus 4.7). Auto-enables interleaved thinking.

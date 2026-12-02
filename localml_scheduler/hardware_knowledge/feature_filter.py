@@ -49,12 +49,7 @@ _STAGE_KEYWORDS: dict[str, list[str]] = {
     ],
 }
 
-_DEFAULT_GRAPH_PATH = (
-    Path(__file__).resolve().parents[2]
-    / "HWKD"
-    / "schema"
-    / "hardware_knowledge_graph.json"
-)
+_DEFAULT_GRAPH_PATH = Path(__file__).resolve().parents[2] / "schema" / "hardware_knowledge_graph.json"
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +204,7 @@ def query_hardware_features(
             "name": _feature_name(feat_props),
             "category": category,
             "description": feat_props.get("description"),
+            "design_summary": feat_props.get("design_summary"),
             "example_code": feat_props.get("example_code"),
             "api_symbols": feat_props.get("api_symbols", []),
             "usage": feat_props.get("usage"),
@@ -372,6 +368,10 @@ def _merge_text_values(*values: Any) -> str:
 
 def _precision_pattern_allowed(pattern: str, policy: PrecisionPolicy) -> bool:
     text = str(pattern or "").lower().replace("-", "_")
+    if policy.mode == "conservative" and re.search(
+        r"\b(?:fp16|float16|bf16|bfloat16|fp64|float64|amp|autocast|gradscaler|quantiz\w*)\b", text
+    ):
+        return False
     requirements = {
         "mxfp8": "mxfp8_te",
         "nvfp4": "nvfp4_te",

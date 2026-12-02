@@ -6,6 +6,7 @@ import re
 import time
 from typing import Any
 
+import jsonschema
 from openai import OpenAI
 
 from config import Config
@@ -13,6 +14,10 @@ from .gemini import FunctionSpec, compile_prompt_to_md
 from .model_profiles import get_profile, supports_json_schema, thinking_json_incompatible, supports_tool_choice_required, get_thinking_extra_body
 
 logger = logging.getLogger("MLEvolve")
+
+
+class LLMRetryExhausted(RuntimeError):
+    """The provider failed every permitted generation attempt."""
 
 
 def _strip_markdown_fences(args: str) -> str:
@@ -146,7 +151,24 @@ def query(
         params["presence_penalty"] = profile["presence_penalty"]
     if extra_body:
         params["extra_body"] = extra_body
-    if func_spec is not None:
+    deepseek_json_response = func_spec is not None and model.lower().startswith("deepseek")
+    if deepseek_json_response:
+        # DeepSeek cannot require a tool call. JSON mode keeps feedback
+        # structured without relying on an optional tool invocation. Its
+        # default thinking mode can otherwise consume the whole output budget.
+        params["response_format"] = {"type": "json_object"}
+        params["extra_body"] = {
+            **params.get("extra_body", {}),
+            "thinking": {"type": "disabled"},
+        }
+        params["messages"] = [*messages, {
+            "role": "user",
+            "content": (
+                f"Return only a JSON object for {func_spec.name} matching this schema: "
+                f"{json.dumps(func_spec.json_schema)}"
+            ),
+        }]
+    elif func_spec is not None:
         tool_dict = func_spec.as_openai_tool_dict
         if not supports_json_schema(model):
             tool_dict.pop("strict", None)
@@ -167,10 +189,16 @@ def query(
 
     if getattr(choice, "finish_reason", None) == "length":
         logger.warning(f"Response truncated by max_tokens ({params.get('max_tokens')}), consider increasing it")
+        if deepseek_json_response:
+            raise ValueError("Structured DeepSeek response was truncated")
 
     if func_spec is None:
         output = message.content or ""
         logger.info(f"OpenAI response: {output}", extra={"verbose": True})
+    elif deepseek_json_response:
+        output = json.loads(message.content or "")
+        jsonschema.validate(output, func_spec.json_schema)
+        logger.info("DeepSeek structured response validated", extra={"verbose": True})
     else:
         if not message.tool_calls:
             raise ValueError("Expected function call, got no tool_calls")
@@ -267,9 +295,12 @@ def generate(
         "model": model,
         "messages": messages,
         "temperature": profile.get("temperature", temperature if temperature is not None else 1.0),
-        "max_tokens": max_tokens if max_tokens is not None else 16384,
         "stream": True,
     }
+    if max_tokens is not None:
+        params["max_tokens"] = max_tokens
+    elif not (model.lower().startswith("deepseek") and use_thinking):
+        params["max_tokens"] = 16384
     if "top_p" in profile:
         params["top_p"] = profile["top_p"]
     if "presence_penalty" in profile:
@@ -289,20 +320,41 @@ def generate(
 
     logger.info(f"generate messages: {len(messages)} turns", extra={"verbose": True})
     for attempt in range(max_retries):
+        attempt_start = time.perf_counter()
         try:
             stream = client.chat.completions.create(**params)
             full_text = ""
+            finish_reason = None
             for chunk in stream:
-                if chunk.choices and chunk.choices[0].delta.content:
-                    full_text += chunk.choices[0].delta.content
+                if chunk.choices:
+                    choice = chunk.choices[0]
+                    if choice.delta.content:
+                        full_text += choice.delta.content
+                    finish_reason = choice.finish_reason or finish_reason
             if "</think>" in full_text:
                 full_text = full_text[full_text.find("</think>") + 8:]
+            if finish_reason == "length":
+                raise ValueError(
+                    f"stream ended at max_tokens={params.get('max_tokens', 'provider default')}"
+                )
+            if not full_text.strip():
+                raise ValueError(f"stream returned no final content (finish_reason={finish_reason})")
+            logger.info(
+                "LLM_TIMING kind=generate model=%s attempt=%d elapsed_seconds=%.3f input_chars=%d output_chars=%d",
+                model,
+                attempt + 1,
+                time.perf_counter() - attempt_start,
+                sum(len(str(message["content"])) for message in messages),
+                len(full_text),
+            )
             logger.info(f"generate response: {full_text}", extra={"verbose": True})
             return full_text
         except Exception as e:
             logger.warning(f"generate failed, retrying {attempt + 1}/{max_retries}: {e}")
             if attempt >= max_retries - 1:
                 logger.error("generate retry limit reached")
-                raise
+                raise LLMRetryExhausted(
+                    f"LLM generation failed after {max_retries} attempts"
+                ) from e
             time.sleep(retry_delay)
     return ""

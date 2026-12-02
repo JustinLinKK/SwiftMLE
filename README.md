@@ -1,4 +1,4 @@
-# Lightning Agent
+# SwiftMLE
 
 This repository keeps two machine-learning agents under `Agent/`:
 
@@ -21,6 +21,23 @@ scheduler admission. Hardware guidance requires the isolated HWKD branch's
 pinned graph environment variables. Scheduler execution uses an opaque script
 runner and does not permit unsafe checkpoint-dependent co-location trials.
 
-# Experiments
+# Experiment Settings
 
-- Make sure you agree to consents on Kaggle before experiments
+> Make sure you agree to consents on Kaggle before experiments
+
+- Devices: A100(80GB), A10 (16 CPU cores)
+
+- Models: Gemini-4-Neon-High, Deepseek-V4.1-Flash-0813
+
+- Agents
+    [NOTES]: Configs are different for A10 and A100
+
+    - MLEvolve(`./Agent/MLEvolve/config/MLEvolve_config.yaml`)
+    - ML-Master(`./Agent/ML-Master/utils/ML-Master_config.yaml`)
+
+- Random Seed: 2026
+
+* Tasks
+    - Vision: petfinder-pawpularity-score, cassava-leaf-disease-classification, uw-madison-gi-tract-image-segmentation
+    - Audio: seti-breakthrough-listen, freesound-audio-tagging-2019
+    - NLP: google-quest-challenge , chaii-hindi-and-tamil-question-answering , detecting-insults-in-social-commentary

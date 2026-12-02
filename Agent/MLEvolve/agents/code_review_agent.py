@@ -1,6 +1,7 @@
 """Code Review Agent: LLM-based code review and fix for node code."""
 
 import logging
+import os
 import time
 from typing import cast
 
@@ -35,7 +36,7 @@ CODE_REVIEW_SPEC = FunctionSpec(
                 )
             },
             "revised_code": {
-                "type": "string",
+                "type": ["string", "null"],
                 "description": (
                     "ONLY if needs_revision=true: Provide targeted fixes using SEARCH/REPLACE diff format.\n\n"
                     "**REQUIRED FORMAT** (use this for each fix):\n"
@@ -60,16 +61,35 @@ CODE_REVIEW_SPEC = FunctionSpec(
 )
 
 
-def run(agent, node: SearchNode) -> str:
+def run(agent, node: SearchNode, *, static_report: dict | None = None) -> str:
     logger.debug(f"[review] node {node.id}")
 
     prompt = get_code_review_prompt(
         task_desc=agent.task_desc,
         code=node.code,
+        exec_timeout_seconds=agent.cfg.exec.timeout,
     )
     internet_clarification = get_internet_clarification(getattr(agent.cfg, "pretrain_model_dir", ""))
     if "Instructions" not in prompt:
         prompt["Instructions"] = {}
+    if os.environ.get("LIGHTNING_V511_PAIRED_TRAINING_EVIDENCE") == "1":
+        from utils.paired_training_gate import missing_paired_evidence
+
+        missing = missing_paired_evidence(node.code)
+        prompt["Instructions"]["Paired training evidence review"] = [
+            "The same rule applies in native and scheduled arms. Before approving, inspect the source for a top-level CandidateAdapter, a truthful literal V511_WORKLOAD_CONTRACT, a literal BATCH_TRAIN, and a fixed TRAIN_EPOCHS / STEPS_PER_EPOCH / TOTAL_OPTIMIZER_UPDATES plan using the actual training loader and exactly one unconditional optimizer.step() per batch.",
+            "If a declaration is absent, needs_revision must be true. Revise the actual candidate code to expose its real model, optimizer, loss, loader, and batch through the adapter and declaration; keep its public validation protocol. Do not add a synthetic proxy, claim a scalar learning rate for multiple-rate groups, or claim an exact update budget for mixed-precision scaler skips.",
+            "CandidateAdapter() must be constructible before main() and cannot read working outputs that main() creates later. Source import must not execute preprocessing or training. The training loader must use the same public rows and batch count on CPU and GPU, without a CPU-only subset. The contract's top-level keys are version, mode, entry, adapter, loss and training; for adapter loss use only {'kind': 'candidate_adapter_training_step'}, and put optimizer {'name': 'adamw' or 'adam' or 'sgd', 'lr': literal, ...}, scheduler {'name': ...}, and backend inside training.",
+            "The isolated predictor has no network access. Unless the source names a verified local pretrained weight file used by both the actual training path and adapter, use pretrained=False in both. Do not approve a source that tries to download weights during adapter model construction. TRAIN_EPOCHS must be one positive integer literal shared by CPU and GPU, never a conditional expression.",
+            "If the current design cannot provide truthful evidence, say so in reasoning and do not approve it. The caller must reject unsupported code before execution; an unsupported source cannot demonstrate dynamic N.",
+            *(["Source gate currently rejects: " + ", ".join(missing) + ". Repair the real candidate before approval."] if missing else []),
+        ]
+    warnings = (static_report or {}).get("warnings") or []
+    if warnings:
+        prompt["Instructions"]["Static checker advisories"] = [
+            "These are possible issues, not confirmed failures; inspect the code before changing it.",
+            *[str(item.get("message", "")) for item in warnings if isinstance(item, dict)],
+        ]
     if "Implementation guideline" in prompt["Instructions"]:
         prompt["Instructions"]["Implementation guideline"].extend(internet_clarification)
     else:

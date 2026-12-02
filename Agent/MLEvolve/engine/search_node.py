@@ -76,7 +76,8 @@ class SearchNode(DataClassJsonMixin):
 
     def __post_init__(self) -> None:
         if self.parent is not None:
-            self.parent.children.add(self)
+            with self.parent.child_count_lock:
+                self.parent.children.add(self)
         if self.stage not in ["root", "improve", "debug", "draft", "fusion_draft", "evolution", "fusion"]:
             raise ValueError(f"Invalid stage: {self.stage}")
 
@@ -198,8 +199,9 @@ class SearchNode(DataClassJsonMixin):
         logger.info("fetch_child_memory")
         summary = []
 
-        candidates = [n for n in self.children
-                      if n.is_buggy is not None or n.stage == "draft"]
+        with self.child_count_lock:
+            candidates = [n for n in self.children
+                          if n.is_buggy is not None or n.stage == "draft"]
 
         # The metric direction is carried by MetricValue.maximize. Without it a
         # minimize metric (RMSE, MAE, logloss) is ranked backwards and the model

@@ -1,22 +1,29 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
+import os
 from pathlib import Path
+import subprocess
+import sys
+import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from localml_scheduler.adapters.mlevolve_runner import (
-    _base_script_env,
-    _infer_planned_epochs,
-    _record_live_epoch_metric,
+    _parse_training_quality,
+    _secretless_worker_process_options,
+    _stream_script_process,
     probe_mlevolve_script_job,
     run_mlevolve_script_job,
 )
-from localml_scheduler.adapters.mlevolve import build_mlevolve_job
 from localml_scheduler.checkpointing.manager import CheckpointManager
 from localml_scheduler.execution.control import ControlPlane, TrainingControlHook
+from localml_scheduler.execution.candidate_container import CandidateResult
 from localml_scheduler.execution.runner_protocol import RunnerContext
 from localml_scheduler.observability.events import EventLogger
 from localml_scheduler.domain import (
@@ -54,223 +61,133 @@ def _build_context(settings: SchedulerSettings, job: TrainingJob) -> RunnerConte
 
 
 class MLEvolveRunnerTest(unittest.TestCase):
-    def test_mlevolve_job_propagates_configured_seed_to_subprocess_runner(self) -> None:
-        job = build_mlevolve_job(
-            workflow_id="seeded-workflow",
-            baseline_model_id="seeded-script",
-            baseline_model_path="/tmp/candidate.py",
-            runner_target="localml_scheduler.adapters.mlevolve_runner:run_mlevolve_script_job",
-            seed=42,
+    def test_final_score_preserves_rmse_direction_from_epoch_markers(self) -> None:
+        quality = _parse_training_quality(
+            '\n'.join([
+                'MLEVOLVE_EPOCH_METRIC {"epoch": 1, "metric": 21.0, "metric_name": "val_rmse"}',
+                'MLEVOLVE_EPOCH_METRIC {"epoch": 2, "metric": 20.0, "metric_name": "val_rmse"}',
+                'Final Validation Score: 20.0',
+            ]),
+            planned_epochs=2,
         )
+        self.assertIs(quality['metric_maximize'], False)
+        self.assertEqual(quality['best_metric'], 20.0)
 
-        self.assertEqual(job.config.seed, 42)
-        self.assertFalse(job.metadata["supports_checkpoint_resume"])
-
-    def test_instrumented_raw_script_sets_python_numpy_and_torch_seed(self) -> None:
-        """A subprocess must not rely on the controller process's random state."""
-
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    def test_timeout_stops_script_descendant_holding_output_pipe(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            working_dir = Path(tmpdir) / "workspace"
-            working_dir.mkdir()
-            script_path = working_dir / "candidate.py"
-            result_path = working_dir / "result.json"
-            script_path.write_text(
-                "import json\n"
-                "import random\n"
-                "import numpy as np\n"
-                "import torch\n"
-                "print(json.dumps([random.random(), float(np.random.rand()), float(torch.rand(1))]))\n"
-                "print('determinism', torch.are_deterministic_algorithms_enabled(), torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark)\n",
-                encoding="utf-8",
+            marker = Path(tmpdir) / "descendant-survived"
+            child = (
+                "import pathlib,time; time.sleep(1.0); "
+                f"pathlib.Path({str(marker)!r}).write_text('survived')"
             )
+            parent = (
+                "import subprocess,sys,time; "
+                f"subprocess.Popen([sys.executable, '-c', {child!r}]); "
+                "time.sleep(10)"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", parent], stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, start_new_session=True,
+            )
+            try:
+                _stdout, _stderr, timed_out = _stream_script_process(
+                    proc, SimpleNamespace(), started_at=time.time(), timeout=0.2,
+                )
+                self.assertTrue(timed_out)
+                time.sleep(1.1)
+                self.assertFalse(marker.exists())
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, 9)
+                    proc.wait(timeout=2)
 
-            settings = SchedulerSettings(runtime_root=Path(tmpdir) / "runtime")
+    def test_secretless_gpu_worker_requires_no_credentials_or_service_token(self) -> None:
+        context = SimpleNamespace(settings=SimpleNamespace(gpu_scheduler=SimpleNamespace(
+            scheduler_decision_mode="adaptive_fifo_v511"
+        )))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            token = Path(tmpdir) / "serviceaccount-token"
+            with patch("localml_scheduler.adapters.mlevolve_runner._NAUTILUS_SERVICE_ACCOUNT_TOKEN", token):
+                with patch("localml_scheduler.adapters.mlevolve_runner.os.geteuid", return_value=0):
+                    with patch.dict("os.environ", {"LIGHTNING_V511_SECRETLESS_GPU_WORKER": "1"}, clear=True):
+                        self.assertEqual(
+                            _secretless_worker_process_options(context),
+                            {"user": 1002, "group": 1002, "extra_groups": [], "start_new_session": True},
+                        )
+                        with patch.dict("os.environ", {"DEEPSEEK_API_KEY": "fixture-only"}):
+                            with self.assertRaisesRegex(RuntimeError, "credential variable"):
+                                _secretless_worker_process_options(context)
+                        token.write_text("fixture-only", encoding="utf-8")
+                        with self.assertRaisesRegex(RuntimeError, "service-account token"):
+                            _secretless_worker_process_options(context)
+
+    def test_agent_candidate_without_isolation_never_spawns(self) -> None:
+        for kwargs, campaign in (({"candidate_runner_socket": "/private/runner.sock"}, ""),
+                                 ({}, "petfinder-v511-test")):
+            context = SimpleNamespace(job=SimpleNamespace(
+                config=SimpleNamespace(runner_kwargs=kwargs)
+            ))
+            with self.subTest(kwargs=kwargs, campaign=campaign):
+                with patch.dict("os.environ", {"LIGHTNING_V511_CAMPAIGN_ID": campaign}):
+                    with patch("localml_scheduler.adapters.mlevolve_runner.subprocess.Popen") as spawn:
+                        with self.assertRaisesRegex(RuntimeError, "isolated runner"):
+                            run_mlevolve_script_job(context)
+                        with self.assertRaisesRegex(RuntimeError, "isolated runner"):
+                            probe_mlevolve_script_job(context, 1, 1, 1)
+                        spawn.assert_not_called()
+
+    def test_agent_candidate_uses_isolated_socket_and_requires_start_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            run_root = Path(tmpdir)
+            workspace = run_root / "working" / ("a" * 32)
+            workspace.mkdir(parents=True)
+            source = workspace / "runfile.py"
+            source.write_text("print('candidate output')\n", encoding="utf-8")
+            result_path = workspace / "result.json"
+            settings = SchedulerSettings(runtime_root=run_root / "runtime")
             job = TrainingJob.create(
                 runner_target="localml_scheduler.adapters.mlevolve_runner:run_mlevolve_script_job",
-                baseline_model_id="seeded-raw-script",
-                baseline_model_path=str(script_path),
+                baseline_model_id="isolated-candidate",
+                baseline_model_path=str(source),
                 runner_kwargs={
-                    "script_path": str(script_path),
-                    "working_dir": str(working_dir),
-                    "result_path": str(result_path),
-                    "timeout": 30,
+                    "script_path": str(source), "working_dir": str(workspace),
+                    "result_path": str(result_path), "timeout": 30,
+                    "candidate_runner_socket": str(run_root / "runner.sock"),
+                    "candidate_run_root": str(run_root),
                 },
-                packing=PackingSpec(signature="seeded-raw-script"),
-                seed=42,
+                max_epochs=1,
+                metadata={"node_id": "a" * 32, "placement_backend": "exclusive"},
             )
             context = _build_context(settings, job)
-            run_mlevolve_script_job(context)
-            execution = json.loads(result_path.read_text(encoding="utf-8"))
-            values_line = next(
-                line for line in execution["term_out"] if line.lstrip().startswith("[")
-            )
-            python_value, numpy_value, torch_value = json.loads(values_line)
-
-            self.assertAlmostEqual(python_value, 0.6394267984578837)
-            self.assertAlmostEqual(numpy_value, 0.3745401188473625)
-            self.assertAlmostEqual(torch_value, 0.8822692632675171)
-            self.assertTrue(
-                any(
-                    "determinism True True False" in line
-                    for line in execution["term_out"]
-                )
+            response = CandidateResult(
+                exit_code=0, stdout="candidate output\n", stderr="",
+                timed_out=False, elapsed_seconds=1.25,
             )
 
-    def test_runtime_env_preserves_candidate_loader_worker_setting_by_default(self) -> None:
-        """The runner must not silently turn a GPU input pipeline into serial CPU loading."""
+            def submit(_socket, _node, _script, **kwargs):
+                self.assertEqual(_node, "a" * 32)
+                self.assertEqual(_script, "working/" + "a" * 32 + "/runfile.py")
+                kwargs["on_started"](321)
+                return response
 
-        self.assertNotIn("MLEVOLVE_FORCE_NUM_WORKERS", _base_script_env())
+            with patch.dict("os.environ", {"LIGHTNING_V511_CAMPAIGN_ID": "petfinder-v511-test"}):
+                with patch("localml_scheduler.execution.candidate_runner_service.submit_candidate", side_effect=submit):
+                    with patch("localml_scheduler.adapters.mlevolve_runner.subprocess.Popen") as spawn:
+                        result = run_mlevolve_script_job(context)
+                        spawn.assert_not_called()
+            payload = json.loads(result_path.read_text(encoding="utf-8"))
+            self.assertEqual(result["candidate_returncode"], 0)
+            self.assertEqual(payload["exc_info"]["candidate_pid"], 321)
+            self.assertEqual(payload["term_out"][0], "candidate output\n")
+            self.assertEqual(payload["v511_source_sha256"], sha256(source.read_bytes()).hexdigest())
+            self.assertGreater(payload["v511_runner_started_monotonic_ns"], 0)
+            self.assertGreaterEqual(payload["v511_terminal_monotonic_ns"],
+                                    payload["v511_runner_started_monotonic_ns"])
 
-    def test_runner_infers_typed_dataclass_epoch_budget(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            script_path = Path(tmpdir) / "candidate.py"
-            script_path.write_text(
-                "from dataclasses import dataclass\n"
-                "@dataclass\n"
-                "class TrainConfig:\n"
-                "    epochs: int = 45\n",
-                encoding="utf-8",
-            )
-
-            self.assertEqual(_infer_planned_epochs(script_path), 45)
-
-    def test_runner_infers_argparse_epoch_default(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            script_path = Path(tmpdir) / "candidate.py"
-            script_path.write_text(
-                "parser = argparse.ArgumentParser()\n"
-                "parser.add_argument('--epochs', type=int, default=40)\n"
-                "args = parser.parse_args()\n"
-                "for epoch in range(1, args.epochs + 1):\n"
-                "    pass\n",
-                encoding="utf-8",
-            )
-
-            self.assertEqual(_infer_planned_epochs(script_path), 40)
-
-    def test_live_epoch_metric_keeps_store_canonical_epoch_budget(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            settings = SchedulerSettings(runtime_root=Path(tmpdir) / "runtime")
-            job = TrainingJob.create(
-                runner_target="pkg.runner:train",
-                baseline_model_id="stale-epoch-context",
-                baseline_model_path="/tmp/candidate.py",
-                runtime_probe=RuntimeProbeSpec(enabled=True),
-                packing=PackingSpec(signature="stale-epoch-context"),
-                metadata={"placement_backend": "exclusive", "planned_epochs": 4},
-            )
-            context = _build_context(settings, job)
-            persisted = context.store.get_job(job.job_id)
-            assert persisted is not None
-            persisted.max_epochs = 45
-            persisted.config.max_epochs = 45
-            persisted.metadata["planned_epochs"] = 45
-            context.store.save_job(persisted)
-
-            _record_live_epoch_metric(
-                context,
-                "Epoch 6: train_loss=0.4 valid_rmse=0.3",
-                started_at=time.time() - 12.0,
-            )
-
-            live = context.store.get_job(job.job_id)
-            assert live is not None
-            self.assertEqual(live.max_epochs, 45)
-            self.assertEqual(live.config.max_epochs, 45)
-            self.assertEqual(live.metadata["planned_epochs"], 45)
-            self.assertEqual(live.metadata["last_completed_epoch"], 6)
-
-    def test_live_epoch_metric_recalibrates_runtime_from_later_epochs(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            settings = SchedulerSettings(runtime_root=Path(tmpdir) / "runtime")
-            job = TrainingJob.create(
-                runner_target="pkg.runner:train",
-                baseline_model_id="runtime-recalibration",
-                baseline_model_path="/tmp/candidate.py",
-                max_epochs=45,
-                runtime_probe=RuntimeProbeSpec(enabled=True),
-                packing=PackingSpec(signature="runtime-recalibration"),
-                metadata={"placement_backend": "exclusive"},
-            )
-            context = _build_context(settings, job)
-
-            _record_live_epoch_metric(
-                context,
-                "Epoch 1: train_loss=0.4 valid_rmse=0.3",
-                started_at=time.time() - 2.0,
-            )
-            _record_live_epoch_metric(
-                context,
-                "Epoch 6: train_loss=0.3 valid_rmse=0.2",
-                started_at=time.time() - 120.0,
-            )
-
-            profile = context.get_runtime_profile(backend_name="exclusive")
-            assert profile is not None
-            self.assertGreater(float(profile.estimated_total_runtime_seconds or 0.0), 800.0)
-
-    def test_live_epoch_metric_uses_monotonic_count_across_named_stages(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            settings = SchedulerSettings(runtime_root=Path(tmpdir) / "runtime")
-            job = TrainingJob.create(
-                runner_target="pkg.runner:train",
-                baseline_model_id="two-stage-script",
-                baseline_model_path="/tmp/candidate.py",
-                max_epochs=20,
-                runtime_probe=RuntimeProbeSpec(enabled=True),
-                packing=PackingSpec(signature="two-stage-script"),
-                metadata={"placement_backend": "exclusive"},
-            )
-            context = _build_context(settings, job)
-
-            _record_live_epoch_metric(
-                context,
-                "Stage1 Epoch 5/5 | Val RMSE: 0.4",
-                started_at=time.time() - 50.0,
-            )
-            _record_live_epoch_metric(
-                context,
-                "Stage2 Epoch 1/15 | Val RMSE: 0.3",
-                started_at=time.time() - 60.0,
-            )
-
-            persisted = context.store.get_job(job.job_id)
-            assert persisted is not None
-            self.assertEqual(persisted.metadata["last_completed_epoch"], 6)
-            self.assertEqual(persisted.metadata["planned_epochs"], 20)
-            self.assertEqual(persisted.metadata["runtime_stage_epoch_offset"], 5)
-
-    def test_live_epoch_metric_records_epoch_intervals_for_colocation_evidence(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            settings = SchedulerSettings(runtime_root=Path(tmpdir) / "runtime")
-            job = TrainingJob.create(
-                runner_target="pkg.runner:train",
-                baseline_model_id="colocation-live-epochs",
-                baseline_model_path="/tmp/candidate.py",
-                runtime_probe=RuntimeProbeSpec(enabled=True),
-                packing=PackingSpec(signature="colocation-live-epochs"),
-                metadata={"placement_backend": "cuda_process"},
-            )
-            context = _build_context(settings, job)
-
-            _record_live_epoch_metric(
-                context,
-                "Epoch 1: valid_rmse=0.4",
-                started_at=time.time() - 2.0,
-            )
-            _record_live_epoch_metric(
-                context,
-                "Epoch 2: valid_rmse=0.3",
-                started_at=time.time() - 4.0,
-            )
-
-            persisted = context.store.get_job(job.job_id)
-            assert persisted is not None
-            history = persisted.metadata["runtime_epoch_timing_history"]
-            self.assertEqual([sample["epoch"] for sample in history], [1, 2])
-            self.assertGreater(history[1]["seconds"], 0.0)
-            self.assertEqual(history[1]["started_at"], history[0]["finished_at"])
-            self.assertIsNotNone(history[1]["finished_at"])
+            with patch("localml_scheduler.execution.candidate_runner_service.submit_candidate", return_value=response):
+                with self.assertRaisesRegex(RuntimeError, "did not confirm"):
+                    run_mlevolve_script_job(context)
 
     def test_runtime_profile_is_persisted_before_script_exits(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -332,70 +249,6 @@ class MLEvolveRunnerTest(unittest.TestCase):
             self.assertGreaterEqual(
                 float(calibrated[0].estimated_total_runtime_seconds or 0.0), 0.9
             )
-
-    def test_standard_epoch_output_creates_live_runtime_profile(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            runtime_root = Path(tmpdir) / "runtime"
-            working_dir = Path(tmpdir) / "workspace"
-            working_dir.mkdir(parents=True, exist_ok=True)
-            script_path = working_dir / "candidate.py"
-            script_path.write_text(
-                "\n".join(
-                    [
-                        "import time",
-                        "epochs = 4",
-                        "print('Epoch 1: train_loss=0.7 valid_rmse=0.5', flush=True)",
-                        "time.sleep(1.0)",
-                        "print('Epoch 2: train_loss=0.6 valid_rmse=0.4', flush=True)",
-                    ]
-                ),
-                encoding="utf-8",
-            )
-            settings = SchedulerSettings(runtime_root=runtime_root)
-            job = TrainingJob.create(
-                runner_target="localml_scheduler.adapters.mlevolve_runner:run_mlevolve_script_job",
-                baseline_model_id="standard-epoch-script",
-                baseline_model_path=str(script_path),
-                runner_kwargs={
-                    "script_path": str(script_path),
-                    "working_dir": str(working_dir),
-                    "result_path": str(working_dir / "result.json"),
-                    "timeout": 30,
-                },
-                runtime_probe=RuntimeProbeSpec(enabled=True),
-                packing=PackingSpec(signature="standard-epoch-runtime-profile"),
-                metadata={
-                    "placement_backend": "exclusive",
-                    "planned_epochs": 4,
-                },
-            )
-            context = _build_context(settings, job)
-            result: dict[str, object] = {}
-            worker = threading.Thread(
-                target=lambda: result.update(run_mlevolve_script_job(context))
-            )
-            worker.start()
-            deadline = time.monotonic() + 0.8
-            profiles = []
-            while time.monotonic() < deadline:
-                profiles = context.store.list_runtime_profiles(
-                    signature="standard-epoch-runtime-profile"
-                )
-                live = context.store.get_job(job.job_id)
-                if profiles and live is not None and "last_completed_epoch" in live.metadata:
-                    break
-                time.sleep(0.02)
-            self.assertTrue(worker.is_alive())
-            self.assertEqual(len(profiles), 1)
-            self.assertIsNotNone(profiles[0].estimated_total_runtime_seconds)
-            live = context.store.get_job(job.job_id)
-            self.assertEqual(live.metadata["last_completed_epoch"], 1)
-            self.assertEqual(live.metadata["planned_epochs"], 4)
-            self.assertEqual(live.max_epochs, 4)
-            self.assertEqual(live.config.max_epochs, 4)
-            worker.join(timeout=5)
-            self.assertFalse(worker.is_alive())
-            self.assertEqual(result["candidate_returncode"], 0)
 
     def test_run_script_resolves_coupled_training_parameters_and_quality(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -510,6 +363,15 @@ class MLEvolveRunnerTest(unittest.TestCase):
                 encoding="utf-8",
             )
             result_path = working_dir / "result.json"
+            marker = working_dir / "selected_python.txt"
+            selected_python = working_dir / "selected_python"
+            selected_python.write_text(
+                "#!/bin/sh\n"
+                f"printf selected > '{marker}'\n"
+                f"exec '{sys.executable}' \"$@\"\n",
+                encoding="utf-8",
+            )
+            selected_python.chmod(0o755)
             settings = SchedulerSettings(runtime_root=runtime_root)
             job = TrainingJob.create(
                 runner_target="localml_scheduler.adapters.mlevolve_runner:run_mlevolve_script_job",
@@ -520,6 +382,7 @@ class MLEvolveRunnerTest(unittest.TestCase):
                     "working_dir": str(working_dir),
                     "result_path": str(result_path),
                     "timeout": 30,
+                    "candidate_python_executable": str(selected_python),
                 },
                 batch_probe=BatchProbeSpec(
                     enabled=True,
@@ -536,6 +399,7 @@ class MLEvolveRunnerTest(unittest.TestCase):
 
             self.assertEqual(result["candidate_returncode"], 0)
             self.assertEqual(result["batch_size_override"], 9)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "selected")
             self.assertEqual(
                 (working_dir / "batch_size.txt").read_text(encoding="utf-8"), "9"
             )

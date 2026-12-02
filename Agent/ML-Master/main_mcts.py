@@ -1,12 +1,17 @@
 import atexit
 import logging
-import shutil
+import os
 import sys
+from pathlib import Path
+
+LIGHTNING_ROOT = Path(__file__).resolve().parents[2]
+if str(LIGHTNING_ROOT) not in sys.path:
+    sys.path.insert(0, str(LIGHTNING_ROOT))
 
 import backend
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
-from agent.mcts_agent import MCTSAgent as Agent
+from agent.mcts_agent import MCTSAgent as Agent, NoReadyParentError
 from interpreter.interpreter_parallel import Interpreter
 from search.journal import Journal
 from search.node import Node
@@ -28,6 +33,8 @@ from rich.status import Status
 from rich.tree import Tree
 from utils.config_mcts import load_task_desc, prep_agent_workspace, save_run, load_cfg
 from plugins import PluginManager
+from localml_scheduler.experiment_progress import CandidateProgress
+from utils.llm_caller import EmptyModelResponseError
 
 class VerboseFilter(logging.Filter):
     """
@@ -135,10 +142,6 @@ def run():
     with Status("Preparing agent workspace (copying and extracting files) ..."):
         prep_agent_workspace(cfg)
 
-    def cleanup():
-        if global_step == 0:
-            shutil.rmtree(cfg.workspace_dir)
-
     if cfg.agent.steerable_reasoning == True:
         logger.warning("Steerable reasoning is enabled, please make sure your open sourced model api support `client.compeletion.create()`, otherwise the process may fail")
         if "gpt" in cfg.agent.code.model or "gemini" in cfg.agent.code.model or "claude" in cfg.agent.code.model:
@@ -148,8 +151,6 @@ def run():
     if cfg.agent.check_format == True:
         logger.warning("Check format is enabled, please make sure you have launched the server, or this step will be skipped")
 
-
-    atexit.register(cleanup)
 
     journal = Journal()
     agent = Agent(
@@ -162,6 +163,14 @@ def run():
     interpreter = Interpreter(
         cfg.workspace_dir, **OmegaConf.to_container(cfg.exec), cfg=cfg  # type: ignore
     )
+    v511_dynamic_width = (
+        os.environ.get("LIGHTNING_SCHEDULER_DECISION_MODE") == "adaptive_fifo_v511"
+        and bool(os.environ.get("LIGHTNING_V511_CAMPAIGN_ID"))
+    )
+    # Keep the original YAML untouched. For v5.1.1, these are producer and
+    # socket capacities; the controller chooses the actual FIFO width.
+    supply_capacity = 6 if v511_dynamic_width else interpreter.max_parallel_run
+    execution_slots = threading.BoundedSemaphore(supply_capacity)
 
     global_step = len(journal)
     prog = Progress(
@@ -176,13 +185,25 @@ def run():
     def exec_callback(*args, **kwargs):
         status.update("[magenta]Executing code...")
         try:
-            return plugins.execute(
-                code=args[0] if args else kwargs["code"],
-                node_id=str(args[1] if len(args) > 1 else kwargs["id"]),
-                default_execute=lambda: interpreter.run(*args, **kwargs),
-            )
+            with execution_slots:
+                return plugins.execute(
+                    code=args[0] if args else kwargs["code"],
+                    node_id=str(args[1] if len(args) > 1 else kwargs["id"]),
+                    default_execute=lambda: interpreter.run(*args, **kwargs),
+                )
         finally:
             status.update("[green]Generating code...")
+
+    if os.environ.get("LIGHTNING_DECOUPLED_SUPPLY") == "1":
+        from localml_scheduler.adapters.mlmaster_supply import run_decoupled_supply
+
+        run_decoupled_supply(
+            agent=agent, interpreter=interpreter, cfg=cfg,
+            exec_callback=exec_callback, save_run=save_run,
+        )
+        interpreter.cleanup_session(-1)
+        plugins.close()
+        return
 
     def step_task(node=None):
         if node:
@@ -191,14 +212,20 @@ def run():
             logger.info(f"[step_task] Processing virtual root node.")
         return agent.step(exec_callback=exec_callback, node=node)
     
-    max_workers = cfg.agent.search.parallel_search_num
+    max_workers = max(cfg.agent.search.parallel_search_num, supply_capacity) if v511_dynamic_width else cfg.agent.search.parallel_search_num
     total_steps = cfg.agent.steps
     
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {executor.submit(step_task) for _ in range(min(max_workers, total_steps))}
         completed = 0
+        consecutive_empty_responses = 0
         lock = threading.Lock()
         while completed < total_steps:
+            if not futures:
+                raise RuntimeError(
+                    f"Only {completed}/{total_steps} candidates executed; "
+                    "the search has no remaining work"
+                )
             
             done, _ = wait(futures, return_when=FIRST_COMPLETED)
             
@@ -206,18 +233,47 @@ def run():
                 futures.remove(fut)
                 try:
                     cur_node = fut.result()
+                    consecutive_empty_responses = 0
                     logger.info(f"current node count is {completed}, current node.id is {cur_node.id}")
+                except NoReadyParentError:
+                    # A different in-flight candidate may make a parent eligible
+                    # after its execution and review finish. Do not create a
+                    # grandchild of an unreviewed candidate or count a phantom node.
+                    logger.info("No evaluated search parent is ready; waiting for in-flight work")
+                    continue
+                except EmptyModelResponseError:
+                    consecutive_empty_responses += 1
+                    if consecutive_empty_responses >= 3:
+                        logger.exception("Three consecutive empty model responses; failing closed")
+                        interpreter.cleanup_session(-1)
+                        plugins.close()
+                        raise
+                    logger.warning(
+                        "Empty model response %s/3; selecting another draft without counting a node",
+                        consecutive_empty_responses,
+                    )
+                    progress = CandidateProgress.from_journal(journal)
+                    if progress.should_submit(total_steps, len(futures)):
+                        futures.add(executor.submit(step_task))
+                    continue
                 except Exception as e:
                     logger.exception(f"Exception during step_task execution: {e}")
-                    cur_node = None
+                    interpreter.cleanup_session(-1)
+                    plugins.close()
+                    raise
 
                 with lock:
                     save_run(cfg, journal)
-                    completed = len(journal)-1. # Exclude virtual node
+                    progress = CandidateProgress.from_journal(journal)
+                    completed = progress.executed
+                    logger.info(
+                        "Candidate progress: %s/%s executed, %s preflight rejected",
+                        completed, total_steps, progress.preflight_rejected,
+                    )
                     if completed == total_steps:
                         logger.info(journal_to_string_tree(journal))
 
-                if completed + len(futures) < total_steps:
+                if progress.should_submit(total_steps, len(futures)):
                     futures.add(executor.submit(step_task, cur_node))
         
     interpreter.cleanup_session(-1)

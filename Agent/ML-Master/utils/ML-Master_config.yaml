@@ -1,0 +1,65 @@
+# NOTE: Baseline config for ML-Master
+
+data_dir: /work/datasets/petfinder-pawpularity-score/prepared/public
+dataset_dir: /work/datasets
+desc_file: /work/datasets/petfinder-pawpularity-score/prepared/public/description.md
+goal: null
+eval: null
+log_dir: /work/study/logs/petfinder-pawpularity-score_ml-master_50nodes
+log_level: INFO
+workspace_dir: /work/study/workspaces/petfinder-pawpularity-score_ml-master_50nodes
+preprocess_data: true
+copy_data: false
+exp_name: petfinder-pawpularity-score_ml-master_50nodes
+exec:
+  timeout: 600
+  format_tb_ipython: false
+max_parallel_run: 3 # NOTE: For A10
+# max_parallel_run: 5 # NOTE: For A100
+agent:
+  steps: 50
+  time_limit: 43200
+  k_fold_validation: 1
+  expose_prediction: false
+  data_preview: true
+  convert_system_to_user: false
+  obfuscate: false
+  check_format: true
+  save_all_submission: true
+  steerable_reasoning: false
+  code:
+    model: deepseek-flash
+    temp: 1.0
+    base_url: http://127.0.0.1:8002/v1
+    api_key: ${oc.env:DEEPSEEK_API_KEY}
+  feedback:
+    model: deepseek-flash
+    temp: 1.0
+    base_url: http://127.0.0.1:8002/v1
+    api_key: ${oc.env:DEEPSEEK_API_KEY}
+  search:
+    max_debug_depth: 20
+    num_drafts: 5
+    invalid_metric_upper_bound: 100
+    metric_improvement_threshold: 0.0001
+    back_debug_depth: 3
+    num_bugs: 1
+    num_improves: 3
+    max_improve_failure: 3
+    parallel_search_num: 5
+  decay:
+    decay_type: piecewise
+    exploration_constant: 1.414
+    lower_bound: 0.5
+    linear_decay:
+      alpha: 0.01
+    exponential_decay:
+      gamma: 0.99
+    piecewise_decay:
+      alpha: 0.01
+      phase_ratios: [0.3, 0.7]
+    dynamic_piecewise_decay:
+      alpha: 0.01
+      phase_ratios: [0.85, 1]
+start_cpu_id: '22'
+cpu_number: '4' # Should be more for A100

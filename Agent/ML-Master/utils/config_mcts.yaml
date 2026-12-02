@@ -1,85 +1,55 @@
-# path to the task data directory
-data_dir: null
-dataset_dir: null
+# NOTE: Baseline config for ML-Master
 
-# either provide a path to a plaintext file describing the task
-desc_file: null
-# or provide the task goal (and optionally evaluation information) as arguments
+data_dir: /work/datasets/petfinder-pawpularity-score/prepared/public
+dataset_dir: /work/datasets
+desc_file: /work/datasets/petfinder-pawpularity-score/prepared/public/description.md
 goal: null
 eval: null
-
-log_dir: ./logs/run
+log_dir: /work/study/logs/petfinder-pawpularity-score_ml-master_50nodes
 log_level: INFO
-workspace_dir: ./workspaces/run
-
-# whether to unzip any archives in the data directory
-preprocess_data: True
-# whether to copy the data to the workspace directory (otherwise it will be symlinked)
-# copying is recommended to prevent the agent from accidentally modifying the original data
-copy_data: False
-
-exp_name: null # a random experiment name will be generated if not provided
-
-# settings for code execution
+workspace_dir: /work/study/workspaces/petfinder-pawpularity-score_ml-master_50nodes
+preprocess_data: true
+copy_data: false
+exp_name: petfinder-pawpularity-score_ml-master_50nodes
 exec:
-  timeout: 32400
-  agent_file_name: runfile.py
-  format_tb_ipython: False
-
-# agent hyperparams
+  timeout: 600
+  format_tb_ipython: false
+  max_parallel_run: 3
 agent:
-  # how many improvement iterations to run
-  steps: 500
-  # total time available to agent
-  time_limit: 43200 # 12 hrs (purely informational, implementation is user's resp)
-  # whether to instruct the agent to use CV (set to 1 to disable)
+  steps: 50
+  time_limit: 43200
   k_fold_validation: 1
-  # whether to instruct the agent to generate a prediction function
-  expose_prediction: False
-  # whether to provide the agent with a preview of the data
-  data_preview: True
-  # whether to convert system messages into user messages
-  convert_system_to_user: False
-  # whether to obfuscate that we're doing kaggle
-  obfuscate: False
-  # check submission format
-  check_format: True
-  # for mcts
-  save_all_submission: True
-  # steerable reasoning, only works when your deepseek api support client.completions.create()
-  steerable_reasoning: True 
-
-  # LLM settings for coding
+  expose_prediction: false
+  data_preview: true
+  convert_system_to_user: false
+  obfuscate: false
+  check_format: true
+  save_all_submission: true
+  steerable_reasoning: false
   code:
-    model: deepseek-r1
-    temp: 0.5
-    base_url: "your_deepseek_url"
-    api_key: "your_deepseek_url"
-
-  # LLM settings for evaluating program output / tracebacks
+    model: deepseek-flash
+    temp: 1.0
+    base_url: http://127.0.0.1:8002/v1
+    api_key: ${oc.env:DEEPSEEK_API_KEY}
   feedback:
-    model: gpt-4o-2024-08-06
-    temp: 0.5
-    base_url: "your_gpt_url"
-    api_key: "your_gpt_api_key"
-
-  # hyperparameters for the tree search
+    model: deepseek-flash
+    temp: 1.0
+    base_url: http://127.0.0.1:8002/v1
+    api_key: ${oc.env:DEEPSEEK_API_KEY}
   search:
-    back_debug_depth: 3
     max_debug_depth: 20
-    debug_prob: 1
     num_drafts: 5
-    num_bugs: 1
-    num_improves: 3
     invalid_metric_upper_bound: 100
     metric_improvement_threshold: 0.0001
+    back_debug_depth: 3
+    num_bugs: 1
+    num_improves: 3
     max_improve_failure: 3
-    parallel_search_num: 3
-  
+    parallel_search_num: 5
   decay:
-    decay_type: piecewise       # decay_type
-    exploration_constant: 1.414        # exploration constant
-    lower_bound: 0.5                   # Lower exploration limit to prevent values from being too small
+    decay_type: piecewise
+    exploration_constant: 1.414
+    lower_bound: 0.5
     linear_decay:
       alpha: 0.01
     exponential_decay:
@@ -90,8 +60,5 @@ agent:
     dynamic_piecewise_decay:
       alpha: 0.01
       phase_ratios: [0.85, 1]
-    
-
-
-
-
+start_cpu_id: '22'
+cpu_number: '4' # Should be more for A100

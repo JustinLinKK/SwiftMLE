@@ -54,6 +54,8 @@ def opt_messages_to_list(
 def compile_prompt_to_md(prompt: PromptType, _header_depth: int = 1) -> str:
     if isinstance(prompt, str):
         return prompt.strip() + "\n"
+    if prompt is None or isinstance(prompt, (bool, int, float)):
+        return f"{prompt}\n"
     elif isinstance(prompt, list):
         return "\n".join([f"- {s.strip()}" for s in prompt] + ["\n"])
 

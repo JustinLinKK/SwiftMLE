@@ -29,11 +29,9 @@ class GlobalMemoryLayer:
         memory_dir: str,
         embedding_model_path: str = "",
         embedding_device: str = "cuda",
-        similarity_threshold: float = 0.7,
     ):
         self.memory_dir = Path(memory_dir)
         self.memory_dir.mkdir(parents=True, exist_ok=True)
-        self.similarity_threshold = similarity_threshold
 
         self.embedding_model = EmbeddingModel(
             model_type="local",

@@ -1,17 +1,52 @@
 # Rules
 
-- Default models are `Deepseek-V4.1-Flash(Medium)`(Using $DEEPSEEK_API_KEY) and `GPT6-Luna(Medium)`
+- Default models are `Deepseek-V4.1-Flash(Medium)`(Using $DEEPSEEK_API_KEY) and `Gemini-4-Hydrogen(Medium)`
 
 - Default agents are `MLEvolve` and `ML-Master`
 
-- Default hardwares are A10(G) and A100
+- All experiments must be done on single GPU (either A100 or A10)
 
-- A10G is available at `ssh AWS-A10G-1`
+    - A10 should be applied using `kubectl` on Nautilus with strictly `16` CPU cores.
+
+    - All experiments should be done in container `downeyflyfan/downeyflyfan-default-docker:latest`.
+
+- Each experiment must contain exactly 50 nodes, including buggy nodes. 
+
+- Runs must be real executions rather than replays, unless explicitly explained.
+
+- All images must be pdf format
+
+- Configs for both agents must follow `./Agent/ML-Master/utils/ML-Master_config.yaml` and `./Agent/MLEvolve/config/MLEvolve_config.yaml`
+
+- Default value for `packaging_eligible` in Scheduler is `True`
+
+- Changes made in submodules of this repo should be seperately pushed to their corresponding repos
+
+- Target Metric for entire repo: Area of the Metic-Time Graph; Final Metric
 
 # Tasks
 
-* Vision: petfinder-pawpularity-score, cassava-leaf-disease-classification, uw-madison-gi-tract-image-segmentation
+- Vision: petfinder-pawpularity-score, cassava-leaf-disease-classification, uw-madison-gi-tract-image-segmentation
 
-* Audio: seti-breakthrough-listen, freesound-audio-tagging-2019
+- Audio: seti-breakthrough-listen, freesound-audio-tagging-2019
 
-* NLP: google-quest-challenge , jigsaw-toxic-comment-classification-challenge, chaii-hindi-and-tamil-question-answering
+- NLP: google-quest-challenge, chaii-hindi-and-tamil-question-answering, detecting-insults-in-social-commentary
+
+# Results
+
+- Reserve logs, trace for every experiment and save them to local records folder
+
+- Once 1 experiment is done, draw 1 pdf image (`[Task_Name]_[Hardware_Name]_[Agent_Name]_[Model_Name]_[Method]_[Date:Time]`), 
+where `Method` can only be `SwiftMLE` or `Baseline`(which doens't use our plugins)
+
+Above is a gantt chart[Nodes in order - Time(in min)], where blue represents successful node, red means buggy nodes, gray means queued nodes;
+
+Below is a Metric-Node Graph. Only improvement is shown on this graph, 
+which means the graph is monotonic(Either non-decreasing or non-increasing depending on what metric is)
+
+Both line chart(Blue) and data point(Red) should be demonstrated in the below graph.
+
+Title of above graph should be `Gantt Chart for [Task_Name]_[Hardware_Name]_[Agent_Name]_[Model_Name]_[Method]`
+
+Title of the below graph should be `Metric-Node Graph (Best [Metric]:[Value])`, 
+where `[Metric]` is the metric used in this task; `[Value]` is the value of the best metric in this experiment

@@ -1,22 +1,139 @@
 """Implementation guideline."""
 
+import os
 import time
+from pathlib import Path
 
 import humanize
-
 
 def get_impl_guideline_from_agent(agent):
     """Build implementation guideline from agent config."""
     tot_time_remaining = agent.acfg.time_limit - (time.time() - agent.start_time)
     exec_timeout = int(min(agent.cfg.exec.timeout, tot_time_remaining))
-    return get_impl_guideline(
+    target_wall_seconds = getattr(agent.acfg, "target_wall_seconds", None)
+    target_remaining = (
+        max(0, int(target_wall_seconds - (time.time() - agent.start_time)))
+        if target_wall_seconds is not None
+        else None
+    )
+    steps_remaining = agent.acfg.steps - agent.current_step
+    paired_v511_evidence = os.environ.get("LIGHTNING_V511_PAIRED_TRAINING_EVIDENCE") == "1"
+    if ((paired_v511_evidence or target_remaining is not None)
+            and getattr(agent, "journal", None) is not None):
+        if paired_v511_evidence:
+            from utils.candidate_progress import non_draft_candidate_progress
+
+            executed = non_draft_candidate_progress(agent.journal).executed
+        else:
+            from localml_scheduler.experiment_progress import CandidateProgress
+
+            executed = CandidateProgress.from_journal(agent.journal).executed
+        steps_remaining = max(0, agent.acfg.steps - executed)
+    guideline = get_impl_guideline(
         tot_time_remaining=tot_time_remaining,
-        steps_remaining=agent.acfg.steps - agent.current_step,
+        steps_remaining=steps_remaining,
         exec_timeout=exec_timeout,
         expose_prediction=getattr(agent.acfg, "expose_prediction", False),
         k_fold_validation=getattr(agent.acfg, "k_fold_validation", 0),
         pretrain_model_dir=getattr(agent.cfg, "pretrain_model_dir", ""),
+        target_wall_remaining_seconds=target_remaining,
     )
+    data_dir = Path(str(getattr(agent.cfg, "data_dir", "")))
+    task_dir = (
+        data_dir.parent.parent.name if data_dir.name == "public" and data_dir.parent.name == "prepared"
+        else data_dir.parent.name if data_dir.name == "public"
+        else data_dir.name
+    )
+    paired_v511_evidence = os.environ.get("LIGHTNING_V511_PAIRED_TRAINING_EVIDENCE") == "1"
+    adapter_guidance = (
+        os.environ.get("LIGHTNING_PREFLIGHT_ADAPTER_GUIDANCE") == "1"
+        or bool(os.environ.get("LIGHTNING_PREFLIGHT_STAGED_IMAGE", "").strip())
+        or paired_v511_evidence
+    )
+    if adapter_guidance and task_dir == "petfinder-pawpularity-score":
+        guideline["Implementation guideline"].extend([
+            "**PetFinder staged CPU preflight contract (only when faithfully implementable):**",
+            "• Keep import-time code to imports, literal constants, and function/class definitions; put training, validation, and submission execution under `if __name__ == '__main__':`.",
+            "• Define a top-level zero-argument `CandidateAdapter` with these exact instance methods: build_model(self, context), build_optimizer(self, model, context), build_train_batch(self, scenario, device), build_validation_batch(self, scenario, device), training_step(self, model, batch, context), and validation_step(self, model, batch, context). Reuse the same model constructor, optimizer, loss, transforms, and forward path used by the actual candidate; never use a synthetic proxy model or different objective.",
+            "• training_step must return a scalar loss tensor with gradients. Do not call backward() or optimizer.step() inside training_step; the CPU checker owns those actions. Do not convert the loss with float() or .item() before returning it.",
+            "• For a single-size image model, define one top-level literal IMG_SIZE (32–1024), use that same image size in the actual candidate's training transform and in CandidateAdapter.build_train_batch(scenario, device), and do not reassign IMG_SIZE or silently substitute an adapter-only size. Read the small real PetFinder public `train.csv` and images at Path(__file__).resolve().parent / 'fixture' (the batch method receives no context argument). Produce image [B,3,IMG_SIZE,IMG_SIZE], the same 12 metadata features [B,12] if your model uses them, and a float32 Pawpularity target [B]. For the normal batch of 2, return both fixture images each time: the CPU checker rebuilds that one-batch fixture for two CPU fixture epochs with persistent model and optimizer state. It also tests a batch size of 1 separately. These are not two epochs over the complete competition dataset. If the real training path changes image size dynamically, omit the adapter rather than claiming a mismatched CPU pass.",
+            (
+                "• If a faithful CPU adapter is impossible for this design, omit CandidateAdapter rather than inventing one; the candidate will not be submitted to the scheduler in this strict staged-preflight run."
+                if os.environ.get("LIGHTNING_PREFLIGHT_REQUIRE_STAGED_MANIFEST") == "1"
+                else ("• This paired experiment requires a faithful adapter for source-bound scheduling evidence. If this design cannot expose one, choose a compatible real model and training path before submitting code; never invent a proxy adapter."
+                      if paired_v511_evidence else
+                      "• If a faithful CPU adapter is impossible for this design, omit CandidateAdapter rather than inventing one; the staged result will be explicitly inconclusive and the graphics-processing-unit run will proceed after static preflight.")
+            ),
+        ])
+        if paired_v511_evidence:
+            guideline["Implementation guideline"].extend([
+                "**Paired A10G training evidence (identical in native and scheduled arms):**",
+                "• Source-bound training evidence is a required part of every generated candidate in this paired experiment. Write the actual CandidateAdapter, fixed update plan, loader, and literal V511_WORKLOAD_CONTRACT in the same runnable source before finalizing it. A candidate missing any of these does not test the dynamic scheduler. Choose a simpler genuine FP32 single-learning-rate design when necessary; do not use mixed-precision scaler skips or a proxy model to satisfy the declaration.",
+                "• Make CandidateAdapter() constructible in a fresh process before main() runs: its constructor must not read a working file produced by preprocessing or training. Build its training loader from the prepared public input through the same pure preprocessing path and same row count used by real training on both CPU and GPU; do not truncate CPU rows or change batch count by device. Keep top-level assignments literal or safe pathlib constants; compute derived constants inside functions. The isolated predictor must import the source and build the actual model, optimizer, batch and loader without executing main().",
+                "• The isolated predictor has no network access. Use pretrained weights only from an explicit available local file that the real training path and adapter both load; otherwise create the genuine model with pretrained=False in both paths. Do not let timm or Hugging Face attempt a remote download when building CandidateAdapter.build_model.",
+                "• Choose a genuine PetFinder model and training path for which the actual model, optimizer, loss, loader, and batch can be faithfully exposed through CandidateAdapter. If a proposed design prevents that, choose another valid design instead of adding a proxy adapter or silently omitting evidence.",
+                "• Use a fixed, finite training plan with these literal names: TRAIN_EPOCHS = a single positive integer literal identical on CPU and GPU (never a device-dependent expression), STEPS_PER_EPOCH = len(train_loader), and TOTAL_OPTIMIZER_UPDATES = TRAIN_EPOCHS * STEPS_PER_EPOCH. Put all three assignments and the training loop together inside one main() function or the `if __name__ == '__main__':` guard. Train with `for epoch in range(TRAIN_EPOCHS):` containing `for batch in train_loader:` and one direct `optimizer.step()` per batch. Keep the training loop free of if/break/continue, wall-clock exits, early stopping, changing sample counts, and mixed-precision scaler skips; each makes the exact remaining successful-update budget unknowable.",
+                "• For a CPU-measurable queued training length, add `CandidateAdapter.build_training_loader(self)` with no other arguments. It must construct the actual deterministic public-data training loader without allocating a GPU tensor. In the same main scope as the training loop, write exactly `train_loader = CandidateAdapter().build_training_loader()` before `STEPS_PER_EPOCH = len(train_loader)` and use that object for every training epoch. Do not replace the direct expression with `adapter.build_training_loader()` or reassign `train_loader`. The isolated CPU check will call the same method; omit it if the real loader depends on GPU state or cannot be built faithfully.",
+                "• Use the same model, optimizer, batch recipe, and loss in CandidateAdapter and actual training. Keep the true training code and public validation protocol; do not replace the candidate with a synthetic proxy. If a faithful fixed-update plan is impossible, state that in the generated code rather than claiming an exact update budget.",
+                "• Keep one image backbone and choose the actual training batch and image size so BATCH_TRAIN * 3 * IMG_SIZE * IMG_SIZE <= 1500000. The released A10G student cannot profile a larger image tensor; this limit applies equally to both experiment arms and does not authorize changing the public validation split.",
+                "• If CandidateAdapter faithfully represents the training step, declare top-level literal `BATCH_TRAIN` and a top-level literal dictionary `V511_WORKLOAD_CONTRACT`. Use version `mlevolve.perfseer_workload.v1`, mode `candidate_adapter`, entry `CandidateAdapter`, adapter `context` and `scenario` dictionaries plus a `batch_spec` matching the adapter's real image/metadata/target tensors with literal dimensions and `$batch` as the first dimension, loss kind `candidate_adapter_training_step`, and training precision `fp32_ieee`, gradient_accumulation_steps 1, the exact optimizer name/hyperparameters (including explicit `foreach` and `fused` for Adam/AdamW), scheduler name, and backend. Use literal values, not variable references. The predictor validates this against the actual adapter; omit the declaration if any field cannot be stated truthfully.",
+                "• Exact declaration nesting: `V511_WORKLOAD_CONTRACT` has only top-level `version`, `mode`, `entry`, `adapter`, `loss`, and `training` (plus optional documented fields). Put `context`, `scenario`, and `batch_spec` inside `adapter`; put `{'kind': 'candidate_adapter_training_step'}` in top-level `loss`; put `precision`, `gradient_accumulation_steps`, `optimizer`, `scheduler`, and `backend` inside `training`. Both `training.optimizer` and `training.scheduler` must be literal dictionaries, never strings: use `{'name': 'none'}` for the scheduler when no scheduler is used. Use lowercase `adam`, `adamw`, or `sgd` for `training.optimizer.name`, a single numeric optimizer learning rate, and explicit `foreach`/`fused` values for Adam or AdamW. Do not put `loss` inside `adapter` or place training fields at the top level. If the real optimizer has multiple learning rates or the exact recipe cannot be expressed, omit the contract rather than inventing a scalar rate.",
+                "• Contract field shapes must be exact: use the `lr` key, not `learning_rate`, in `training.optimizer`; include its real `weight_decay`, `foreach`, and `fused` settings. Every tensor leaf in `adapter.batch_spec` must be a dictionary such as `{'shape': ['$batch', 3, 224, 224], 'dtype': 'float32'}` when the actual image size is 224; substitute the actual literal image size if it differs. A bare dimension list like `['$batch', 3, 224, 224]` is invalid. Match the nested batch keys and dtypes that `CandidateAdapter.build_train_batch` actually returns.",
+            ])
+        if os.environ.get("LIGHTNING_CANDIDATE_MEMORY_LIMIT_GIB") == "3":
+            for index, line in enumerate(guideline["Implementation guideline"]):
+                if line == "• Use DataLoader with num_workers>=2 for speed":
+                    guideline["Implementation guideline"][index] = (
+                        "• 3 GiB candidate host-memory limit: use DataLoader "
+                        "num_workers=0 and persistent_workers=False; do not fork "
+                        "large datasets or loaded models, and keep image caches "
+                        "file-backed instead of materializing them in every worker."
+                    )
+                    break
+    elif adapter_guidance and task_dir == "cassava-leaf-disease-classification":
+        guideline["Implementation guideline"].extend([
+            "**Cassava staged CPU preflight contract:**",
+            "• Keep import-time code to imports, literal constants, and function/class definitions; put training, validation, and submission under `if __name__ == '__main__':`.",
+            "• Define a zero-argument CandidateAdapter with build_model(self, context), build_optimizer(self, model, context), build_train_batch(self, scenario, device), build_validation_batch(self, scenario, device), training_step(self, model, batch, context), and validation_step(self, model, batch, context). Reuse the same model, transforms, optimizer, loss and forward path as actual training, not a proxy.",
+            "• Define one literal IMG_SIZE used by the real transform and adapter. Read real labeled train.csv and train_images from Path(__file__).resolve().parent / 'fixture'. Support two CPU fixture epochs with persistent model and optimizer state. Return a scalar training loss with gradients; do not call backward() or optimizer.step() in training_step.",
+            ("• A candidate without a faithful admissible adapter will not be submitted in this strict staged-preflight run."
+             if os.environ.get("LIGHTNING_PREFLIGHT_REQUIRE_STAGED_MANIFEST") == "1"
+             else "• If a faithful adapter is impossible, omit it; the staged result will be inconclusive and the GPU run may proceed after static preflight."),
+        ])
+    elif adapter_guidance and task_dir == "uw-madison-gi-tract-image-segmentation":
+        guideline["Implementation guideline"].extend([
+            "**UW-Madison staged CPU preflight contract:**",
+            "• Keep import-time code to imports, literal constants, and function/class definitions; put dataset discovery, training, validation, and submission under `if __name__ == '__main__':`.",
+            "• Define a zero-argument CandidateAdapter with build_model(self, context), build_optimizer(self, model, context), build_train_batch(self, scenario, device), build_validation_batch(self, scenario, device), training_step(self, model, batch, context), and validation_step(self, model, batch, context). Reuse the actual segmentation model, image/mask transforms, optimizer, loss, and forward path, not a proxy.",
+            "• Define exactly one top-level literal IMG_SIZE (32–1024) and IN_CHANNELS (1 or 3) matching the actual image tensors. Read the six real public class rows for two target slices in Path(__file__).resolve().parent / 'fixture/train.csv'; the fixture also contains each target's adjacent PNG slices under fixture/train/case*/case*_day*/scans/ for three-slice inputs. Decode the same run-length encoded masks used by actual training, including one empty and one positive target; return image [B,IN_CHANNELS,IMG_SIZE,IMG_SIZE] and segmentation targets with the same shape and dtype as real training for batch sizes 2 and 1. The CPU checker runs two epochs on this small real fixture with persistent model and optimizer state, not on the full competition dataset.",
+            "• training_step returns a finite scalar loss with gradients; do not call backward() or optimizer.step() in the adapter. Do not call the fixture-only adapter from the GPU candidate's main entrypoint.",
+            ("• A candidate without a faithful admissible adapter will not be submitted in this strict staged-preflight run."
+             if os.environ.get("LIGHTNING_PREFLIGHT_REQUIRE_STAGED_MANIFEST") == "1"
+             else "• If a faithful adapter is impossible, omit it; the staged result is inconclusive and the GPU run may proceed after static preflight."),
+        ])
+    elif adapter_guidance and task_dir == "google-quest-challenge":
+        guideline["Implementation guideline"].extend([
+            "**Google QUEST staged CPU preflight contract (only when faithfully implementable):**",
+            "• Keep import-time code to imports, literal constants, and function/class definitions. Put dataset loading, training, validation, and submission execution under `if __name__ == '__main__':`.",
+            "• Define a top-level zero-argument CandidateAdapter with build_model(self, context), build_optimizer(self, model, context), build_train_batch(self, scenario, device), build_validation_batch(self, scenario, device), training_step(self, model, batch, context), and validation_step(self, model, batch, context). Reuse the same model, tokenizer, optimizer, all target columns, loss, and forward path as actual training; do not use a proxy model or objective.",
+            "• Define one top-level literal MAX_LENGTH (32–2048) used by both real training and the adapter; do not reassign it. Read the three real public rows from Path(__file__).resolve().parent / 'fixture' / 'train.csv', including question_title, question_body, answer, and every target column named by sample_submission.csv. Support batch sizes 2 and 1 and two CPU fixture epochs with persistent model and optimizer state. These are not two epochs over the complete competition dataset.",
+            "• training_step returns a finite scalar loss tensor with gradients; never call backward() or optimizer.step() inside it. Offline tokenizer/model loading must use the same verified local cache as the real candidate and must not download during preflight.",
+            (
+                "• If a faithful adapter is impossible, omit CandidateAdapter; the candidate will not be submitted to the scheduler in this strict staged-preflight run."
+                if os.environ.get("LIGHTNING_PREFLIGHT_REQUIRE_STAGED_MANIFEST") == "1"
+                else "• If a faithful adapter is impossible, omit CandidateAdapter; the staged result will be explicitly inconclusive and the GPU run may proceed after static preflight."
+            ),
+        ])
+    enabled = {item.strip().lower() for item in os.environ.get("LIGHTNING_PLUGINS", "").split(",")}
+    if "predictor" in enabled and not paired_v511_evidence:
+        from localml_scheduler.adapters.predictor_prompt_guidance import calibration_guidance
+
+        advice = calibration_guidance(
+            os.environ.get("LIGHTNING_PERFSEER_PEAK_CALIBRATION_PATH")
+        )
+        if advice:
+            guideline["Implementation guideline"].append(advice)
+    return guideline
 
 
 def _format_time(time_in_sec):
@@ -31,12 +148,13 @@ def get_impl_guideline(
     expose_prediction: bool = False,
     k_fold_validation: int = 0,
     pretrain_model_dir: str = "",
+    target_wall_remaining_seconds: int | None = None,
 ) -> dict:
     """Build implementation guideline from time and config."""
     impl_guideline = [
         f"**Resource Budget**: Time left ≈ {_format_time(tot_time_remaining)} | Steps left = {steps_remaining} | Max execution time per run = {humanize.naturaldelta(exec_timeout)}",
         "",
-        "**Note:** Code execution MUST complete within 9 hours (hard limit) — any solution exceeding this will be invalid. Within this constraint, prioritize performance and optimization.",
+        f"**Note:** Code execution MUST complete within {humanize.naturaldelta(exec_timeout)} (hard limit) — any solution exceeding this will be invalid. Within this constraint, prioritize performance and optimization.",
         "🎯 **CRITICAL REQUIREMENTS** (Non-Negotiable):",
         "",
         "**1. Model Inference for ALL Predictions**",
@@ -70,7 +188,7 @@ def get_impl_guideline(
         "",
         "📁 **Directories**: Input data in `./input/`, submission in `./submission/`, temp files in `./working/`",
         "",
-        f"📦 **Packages & Internet**: numpy, pandas, sklearn, torch, transformers, timm, xgboost, lightgbm (all pre-installed). torch.hub.load(), HuggingFace, etc. available during development."
+        "📦 **Packages & Internet**: numpy, pandas, sklearn, torch, transformers, timm, xgboost, lightgbm (all pre-installed). torch.hub.load(), HuggingFace, etc. available during development."
         + (f" Offline models at `{pretrain_model_dir}`" if pretrain_model_dir else ""),
         "",
         "⚠️ **API Compatibility**: LightGBM/XGBoost: ❌ `fit(..., early_stopping_rounds=...)` → ✅ LightGBM: `fit(..., callbacks=[lgb.early_stopping(...)])` ✅ XGBoost: `XGBClassifier(early_stopping_rounds=...)`",
@@ -89,6 +207,37 @@ def get_impl_guideline(
         "□ Did my local validation preserve the original task semantics instead of a simpler proxy?",
         "□ Is my reported `Final Validation Score` computed with the official metric definition rather than a proxy metric?",
     ]
+    if target_wall_remaining_seconds is not None:
+        seconds_per_node = target_wall_remaining_seconds // max(1, steps_remaining)
+        training_seconds = min(exec_timeout, 180)
+        if target_wall_remaining_seconds > 0:
+            training_seconds = min(training_seconds, max(1, seconds_per_node - 90))
+        impl_guideline[0] = (
+            f"**Resource Budget**: Time left ≈ {_format_time(target_wall_remaining_seconds)} "
+            f"| Steps left = {steps_remaining} | Max execution time per run = "
+            f"{training_seconds} seconds"
+        )
+        if target_wall_remaining_seconds > 0:
+            target_note = (
+                f"**End-to-end search target:** {seconds_per_node} seconds end-to-end per node, "
+                "including code generation, checks, training, and scoring."
+            )
+        else:
+            target_note = (
+                "**End-to-end search target:** The four-hour target has elapsed; "
+                "continue producing genuinely executed and evaluated candidates, "
+                "not one-second or fake runs."
+            )
+        impl_guideline[2] = (
+            f"{target_note} Design this candidate to finish training, validation, "
+            f"and test inference within {training_seconds} seconds on one GPU. "
+            "Use one fixed hold-out split, one image backbone, and at most two "
+            "training epochs; defer cross-validation and ensembling until after the "
+            "50 candidate evaluations. Train on the complete training portion and "
+            "score the official validation metric from real model predictions; "
+            "do not use a proxy target, fake score, or smaller data sample. "
+            "Prefer compact code changes and reuse valid deterministic caches."
+        )
     if expose_prediction:
         impl_guideline.append(
             "The implementation should include a predict() function, "

@@ -1,7 +1,8 @@
 """Incremental time-aware GPU placement planning.
 
-VRAM is a feasibility constraint in this module. It is never an objective to
-maximize; placement value comes exclusively from projected/measured drain time.
+VRAM is a feasibility constraint. Cooperative v3 uses predicted busy bands/FIFO
+and live incumbent interference; opt-in v4 uses FIFO/age and request latency.
+Legacy measured-profile placement retains its projected drain-time objective.
 """
 
 from __future__ import annotations
@@ -9,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Iterable
 
-from ..domain import SchedulingClass, TrainingJob, parse_timestamp
+from ..domain import SchedulingClass, TrainingJob
 from ..config import SCHEDULER_DECISION_MODE_BACKEND_AWARED, SchedulerSettings
 from .backend_aware_planner import BackendAwarePlacementPlanner
 from .candidate_generator import CandidateGenerator
@@ -20,6 +21,7 @@ from .policies import SchedulingPolicy
 from .queue import RunnableJobQueue
 from .resource_estimator import ResourceEstimator
 from .time_objective import TimeAwareObjectiveScorer
+from .cold_start import cold_start_plan
 
 
 class PlacementPlanner:
@@ -65,50 +67,22 @@ class PlacementPlanner:
         return self.candidate_generator.candidate_batch_sizes(job)
 
     def _effective_priority(self, job: TrainingJob, *, now: datetime) -> int:
-        if not self.settings.enable_priority_aging or self.settings.aging_interval_seconds <= 0:
-            return int(job.priority)
-        submitted = parse_timestamp(job.submitted_at)
-        waited_seconds = max(0.0, (now - submitted).total_seconds()) if submitted is not None else 0.0
-        bonus = int(waited_seconds // self.settings.aging_interval_seconds) * self.settings.aging_priority_increment
-        return int(job.priority) + bonus
+        return int(job.priority)
 
     def _time_aware_window(self, jobs: list[TrainingJob], *, now: datetime) -> tuple[list[TrainingJob], TrainingJob | None]:
+        """Preserve all cooperative candidates for feasibility/busy/FIFO ranking."""
         probe_feature_enabled = self.settings.gpu_scheduler.exclusive_probe.enabled
-        normal_jobs = [
-            job
-            for job in jobs
-            if job.scheduling_class == SchedulingClass.NORMAL
-            or (job.scheduling_class == SchedulingClass.EXCLUSIVE_PROBE and not probe_feature_enabled)
-        ]
-        priority = sorted(normal_jobs, key=lambda job: (-self._effective_priority(job, now=now), job.queue_sequence, job.job_id))[
-            : self.settings.gpu_scheduler.priority_window_size
-        ]
-        oldest = sorted(
-            normal_jobs,
-            key=lambda job: (
-                parse_timestamp(job.submitted_at) or now,
-                job.queue_sequence,
-                job.job_id,
-            ),
-        )[: self.settings.gpu_scheduler.oldest_window_size]
-        starving = [
-            job
-            for job in normal_jobs
-            if (now - (parse_timestamp(job.submitted_at) or now)).total_seconds() >= self.settings.gpu_scheduler.starvation_timeout_seconds
-        ]
+        normal_jobs = [job for job in jobs if job.scheduling_class == SchedulingClass.NORMAL
+                       or (job.scheduling_class == SchedulingClass.EXCLUSIVE_PROBE and not probe_feature_enabled)]
+        # Cooperative admission applies feasibility/busy/FIFO before selection;
+        # an upstream static-priority window must not hide eligible older jobs.
+        cooperative = [job for job in normal_jobs if job.metadata.get("cooperative_trial")]
+        priority = sorted([job for job in normal_jobs if not job.metadata.get("cooperative_trial")],
+                          key=lambda job: (-int(job.priority), job.job_id))[
+            : self.settings.gpu_scheduler.priority_window_size]
         probes = [job for job in jobs if probe_feature_enabled and job.scheduling_class == SchedulingClass.EXCLUSIVE_PROBE]
-        by_id = {job.job_id: job for job in [*priority, *oldest, *probes, *starving]}
-        window = sorted(by_id.values(), key=lambda job: (-self._effective_priority(job, now=now), job.queue_sequence, job.job_id))
-        mandatory = min(
-            starving,
-            key=lambda job: (
-                parse_timestamp(job.submitted_at) or now,
-                job.queue_sequence,
-                job.job_id,
-            ),
-            default=None,
-        )
-        return window, mandatory
+        window = sorted([*cooperative, *priority, *probes], key=lambda job: (-int(job.priority), job.job_id))
+        return window, None
 
     def _fastest_time_option(self, job: TrainingJob, backend_name: str):
         try:
@@ -149,7 +123,7 @@ class PlacementPlanner:
         probe_feature_enabled = self.settings.gpu_scheduler.exclusive_probe.enabled
         probes = [job for job in window if probe_feature_enabled and job.scheduling_class == SchedulingClass.EXCLUSIVE_PROBE]
         if probes:
-            probe = sorted(probes, key=lambda job: (-self._effective_priority(job, now=now), job.queue_sequence, job.job_id))[0]
+            probe = sorted(probes, key=lambda job: (-self._effective_priority(job, now=now), job.job_id))[0]
             if active_jobs:
                 return None
             return DispatchPlan(
@@ -166,14 +140,46 @@ class PlacementPlanner:
             return None
 
         normal_window = [job for job in window if job.scheduling_class == SchedulingClass.NORMAL]
+        if getattr(self.estimator.ml_predictor, "uses_predicted_profiles", False):
+            allowance = self.estimator.safe_budget_mb() - active_vram_mb
+            if allowance <= 0:
+                return None
+            backend = self.settings.gpu_scheduler.packing_backend
+            fit_allowance = (self.estimator.safe_budget_mb()
+                             if self.settings.gpu_scheduler.feedback_latency.enabled else allowance)
+            normal_window = [job for job in normal_window if
+                self.estimator.estimate_peak_vram_mb(job, self.estimator.resolved_batch_size(job), backend) <= fit_allowance]
+            if not normal_window:
+                return None  # Do not bypass a predicted peak rejection via solo fallback.
         backend_aware_window = list(normal_window)
         if mandatory is not None:
             normal_window = [mandatory]
+
+        cooperative_plan = cold_start_plan(
+            self, normal_window, active_jobs, backend_available, active_vram_mb,
+            mandatory=mandatory, now=now,
+        )
+        if cooperative_plan is not None:
+            return cooperative_plan
+        if active_jobs and self.settings.gpu_scheduler.feedback_latency.enabled:
+            return None  # V4 cannot bypass missing evidence via a legacy packing path.
+        if not active_jobs and anchor.metadata.get("cooperative_trial"):
+            budget = self.estimator.safe_budget_mb()
+            allowance = budget - active_vram_mb
+            if allowance <= 0:
+                return None
+        if active_jobs:
+            # A blocked cold-start combination must not bypass its guard via
+            # the profile-only planner or trigger that planner's batch sweep.
+            normal_window = [job for job in normal_window if not job.metadata.get("cooperative_trial")]
+            if not normal_window:
+                return None
 
         if not active_jobs:
             if (
                 self.settings.gpu_scheduler.scheduler_decision_mode
                 == SCHEDULER_DECISION_MODE_BACKEND_AWARED
+                and not self.settings.gpu_scheduler.feedback_latency.enabled
             ):
                 pair_plan = self.backend_aware.choose_empty(
                     backend_aware_window,
@@ -201,7 +207,7 @@ class PlacementPlanner:
                     solo_remaining = self._predicted_solo_remaining(job)
                     if option is not None and solo_remaining is not None:
                         anchor_candidates.append(
-                            ((solo_remaining, -self._effective_priority(job, now=now), job.queue_sequence, job.job_id), job, backend_name, option)
+                            ((self.estimator.workload_rank(job, prefer_high=True, batch_size=option.batch_size), solo_remaining, -self._effective_priority(job, now=now), job.job_id), job, backend_name, option)
                         )
             if anchor_candidates:
                 _, selected_job, backend_name, option = min(anchor_candidates, key=lambda item: item[0])
@@ -209,49 +215,13 @@ class PlacementPlanner:
                     mode="stack_anchor",
                     backend_name=backend_name,
                     job_ids=(selected_job.job_id,),
-                    reason="shortest remaining-time stack anchor",
+                    reason="workload-ranked stack anchor with measured runtime",
                     batch_overrides={selected_job.job_id: option.batch_size},
                     objective_breakdown={
                         "remaining_runtime_seconds": option.remaining_runtime_seconds,
                         "seconds_per_epoch": option.seconds_per_epoch,
                         "requires_live_trial": False,
                     },
-                    mandatory_anchor_job_id=mandatory.job_id if mandatory else None,
-                    objective_version=self.settings.gpu_scheduler.objective.objective_version,
-                )
-            # A single, unknown-runtime job is still safe to launch through the
-            # configured packed backend.  This is a transport decision, not an
-            # admission of a second job: the scheduler retains one-job
-            # execution until it has profile evidence for colocation.  It is
-            # essential for MPS because the daemon's logical CUDA namespace is
-            # different from an exclusive worker's physical namespace.
-            packing_backend = self.settings.gpu_scheduler.packing_backend
-            packed_anchor = next(
-                (
-                    job
-                    for job in normal_window
-                    if backend_available.get(packing_backend, False)
-                    and self.compatibility.pack_eligible(
-                        job, backend_name=packing_backend
-                    )
-                ),
-                None,
-            )
-            if packed_anchor is not None:
-                backend_config: dict[str, object] = {}
-                if packing_backend == "mps_process":
-                    backend_config = {
-                        "allocation_percentages": [
-                            self.settings.gpu_scheduler.mps.default_primary_active_thread_pct,
-                            self.settings.gpu_scheduler.mps.default_secondary_active_thread_pct,
-                        ]
-                    }
-                return DispatchPlan(
-                    mode="stack_anchor",
-                    backend_name=packing_backend,
-                    job_ids=(packed_anchor.job_id,),
-                    reason="runtime estimate unavailable; packed-backend solo anchor",
-                    backend_config=backend_config,
                     mandatory_anchor_job_id=mandatory.job_id if mandatory else None,
                     objective_version=self.settings.gpu_scheduler.objective.objective_version,
                 )
@@ -262,21 +232,24 @@ class PlacementPlanner:
             if exclusive_candidates:
                 option, selected_job = min(
                     exclusive_candidates,
-                    key=lambda item: (item[0].remaining_runtime_seconds, -self._effective_priority(item[1], now=now), item[1].job_id),
+                    key=lambda item: (self.estimator.workload_rank(item[1], prefer_high=True, batch_size=item[0].batch_size), item[0].remaining_runtime_seconds, -self._effective_priority(item[1], now=now), item[1].job_id),
                 )
                 return DispatchPlan(
                     mode="exclusive",
                     backend_name="exclusive",
                     job_ids=(selected_job.job_id,),
-                    reason="shortest remaining-time exclusive fallback",
+                    reason="workload-ranked exclusive fallback with measured runtime",
                     batch_overrides={selected_job.job_id: option.batch_size},
                     mandatory_anchor_job_id=mandatory.job_id if mandatory else None,
                     objective_version=self.settings.gpu_scheduler.objective.objective_version,
                 )
+            fallback = min(normal_window, key=lambda job: (
+                self.estimator.workload_rank(job, prefer_high=True),
+                -self._effective_priority(job, now=now), job.job_id), default=anchor)
             return DispatchPlan(
                 mode="exclusive",
                 backend_name="exclusive",
-                job_ids=(anchor.job_id,),
+                job_ids=(fallback.job_id,),
                 reason="runtime estimate unavailable; exclusive fallback",
                 mandatory_anchor_job_id=mandatory.job_id if mandatory else None,
                 objective_version=self.settings.gpu_scheduler.objective.objective_version,
@@ -319,7 +292,7 @@ class PlacementPlanner:
             )
             if solo_remaining is not None and has_backend_option:
                 ordered_candidates.append(
-                    ((solo_remaining, -self._effective_priority(job, now=now), job.queue_sequence, job.job_id), job)
+                    ((self.estimator.workload_rank(job, prefer_high=False), solo_remaining, -self._effective_priority(job, now=now), job.job_id), job)
                 )
         for _, candidate_job in sorted(ordered_candidates, key=lambda item: item[0]):
             evaluations = [

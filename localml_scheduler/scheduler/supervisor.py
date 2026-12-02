@@ -65,6 +65,10 @@ class WorkerSupervisor:
             settings, self.executor, backends=backends
         )
         self._groups: dict[str, PlacementGroupHandle] = {}
+        # Absence from a freshly constructed supervisor is not exit evidence.
+        # These receipts belong only to this supervisor and the latest launch.
+        self._reaped_job_ids: set[str] = set()
+        self._reaped_exit_codes: dict[str, int] = {}
 
     def _concurrency_enabled(self) -> bool:
         return bool(self.settings.gpu_scheduler.enabled)
@@ -150,6 +154,23 @@ class WorkerSupervisor:
         job_ids = self.active_job_ids()
         return job_ids[0] if job_ids else None
 
+    def has_live_process(self, job_id: str) -> bool:
+        """Include a paused child's parent while it is still unwinding."""
+        return any(worker.handle.process.poll() is None for group in self._groups.values()
+                   for name, worker in group.workers.items() if name == job_id)
+
+    def has_reaped_process(self, job_id: str) -> bool:
+        """Whether this supervisor observed exit after the job's latest launch."""
+        return job_id in self._reaped_job_ids
+
+    def observed_exit_code(self, job_id: str) -> int | None:
+        """Return the observed exit code; missing evidence is not success."""
+        return self._reaped_exit_codes.get(job_id)
+
+    def _record_process_exit(self, job_id: str, returncode: int) -> None:
+        self._reaped_exit_codes[job_id] = returncode
+        self._reaped_job_ids.add(job_id)
+
     def placement_for(
         self,
         plan_mode: str,
@@ -182,36 +203,21 @@ class WorkerSupervisor:
                 batch_overrides=batch_overrides or {},
                 fallback_order=fallback_order or [],
             )
-        # The supervisor also launches CPU-only MLEvolve candidates so their
-        # lifecycle is recorded uniformly.  They do not reserve a CUDA device:
-        # treating an ``exclusive`` CPU worker as an exclusive GPU group leaves
-        # the accelerator idle and prevents a READY GPU job from starting.
-        # Missing job metadata is handled conservatively as GPU work.
-        def requires_gpu(job_id: str) -> bool:
-            job = self.store.get_job(job_id)
-            return job is None or bool(job.resource_requirements.requires_gpu)
-
-        requested_gpu = any(requires_gpu(job_id) for job_id in job_ids)
-        active_gpu_groups = [
-            group
-            for group in self._groups.values()
-            if any(
-                self._worker_is_alive(worker) and requires_gpu(active_job_id)
-                for active_job_id, worker in group.workers.items()
-            )
-        ]
-        if not requested_gpu:
+        draining = [worker.job_id for group in self._groups.values()
+                    for worker in group.workers.values()
+                    if worker.handle.process.poll() is None and (
+                        worker.job_id in job_ids or (
+                            (job := self.store.get_job(worker.job_id)) is not None
+                            and (job.status in {JobStatus.PAUSING, JobStatus.PAUSED, JobStatus.RECOVERABLE}
+                                 or job.status.is_terminal)))]
+        if draining:
             return PlacementDecision(
-                can_run=True,
-                reason="CPU-only work does not consume a GPU slot",
-                gpu_slot=0,
-                mode=plan_mode,
-                backend_name=plan_backend_name,
-                job_ids=job_ids,
-                batch_overrides=batch_overrides or {},
+                can_run=False, reason="worker processes are still exiting: " + ", ".join(draining),
+                gpu_slot=0, mode=plan_mode, backend_name=plan_backend_name,
+                job_ids=job_ids, batch_overrides=batch_overrides or {},
                 fallback_order=fallback_order or [],
             )
-        if not active_gpu_groups:
+        if not self._groups:
             return PlacementDecision(
                 can_run=True,
                 reason="GPU slot available",
@@ -224,12 +230,7 @@ class WorkerSupervisor:
             )
 
         if not self._concurrency_enabled():
-            active_jobs = [
-                job_id
-                for group in active_gpu_groups
-                for job_id, worker in group.workers.items()
-                if self._worker_is_alive(worker)
-            ]
+            active_jobs = self.active_job_ids()
             return PlacementDecision(
                 can_run=False,
                 reason=f"GPU busy with jobs {', '.join(active_jobs)}",
@@ -265,7 +266,7 @@ class WorkerSupervisor:
                 fallback_order=fallback_order or [],
             )
 
-        for active_group in active_gpu_groups:
+        for active_group in self._groups.values():
             if not self._overlap_allowed_for_backend(active_group.backend_name):
                 return PlacementDecision(
                     can_run=False,
@@ -312,6 +313,8 @@ class WorkerSupervisor:
         if backend is None:
             return decision
         for job in jobs:
+            self._reaped_job_ids.discard(job.job_id)
+            self._reaped_exit_codes.pop(job.job_id, None)
             self.control_plane.initialize_job(job.job_id)
             self.control_plane.clear_command(job.job_id)
         handles = backend.launch(jobs)
@@ -349,15 +352,19 @@ class WorkerSupervisor:
                         JobStatus.CANCELLED,
                         JobStatus.PAUSED,
                     }:
+                        returncode = worker.handle.process.poll()
+                        if returncode is None:
+                            continue  # Keep the process handle until real exit.
                         snapshots.append(
                             WorkerSnapshot(
                                 job_id=job_id,
                                 group_id=group_id,
                                 alive=False,
-                                returncode=worker.handle.process.poll(),
+                                returncode=returncode,
                                 reported_by="store",
                             )
                         )
+                        self._record_process_exit(job_id, returncode)
                         del group.workers[job_id]
                         continue
                     returncode = worker.handle.process.poll()
@@ -372,6 +379,7 @@ class WorkerSupervisor:
                             reported_by="process",
                         )
                     )
+                    self._record_process_exit(job_id, returncode)
                     del group.workers[job_id]
                     continue
                 returncode = worker.handle.process.poll()
@@ -386,6 +394,7 @@ class WorkerSupervisor:
                         reported_by="process",
                     )
                 )
+                self._record_process_exit(job_id, returncode)
                 del group.workers[job_id]
             self._refresh_group_shape(group_id)
         return snapshots
@@ -413,16 +422,20 @@ class WorkerSupervisor:
                 seen_processes.add(process.pid)
                 terminate_process_tree(process, timeout=2.0)
         self._groups = {}
+        self._reaped_job_ids.clear()
+        self._reaped_exit_codes.clear()
 
     def _refresh_group_shape(self, group_id: str) -> None:
         group = self._groups.get(group_id)
         if group is None:
             return
-        alive_workers = {
-            job_id: worker
-            for job_id, worker in group.workers.items()
-            if self._worker_is_alive(worker)
-        }
+        alive_workers = {}
+        for job_id, worker in group.workers.items():
+            returncode = worker.handle.process.poll()
+            if returncode is None:
+                alive_workers[job_id] = worker
+            else:
+                self._record_process_exit(job_id, returncode)
         group.workers = alive_workers
         group.fallback_order = [
             job_id for job_id in group.fallback_order if job_id in alive_workers

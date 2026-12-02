@@ -176,17 +176,7 @@ class SchedulerClient:
         job.metadata["runner_contract"] = RUNNER_CONTRACT_SUBPROCESS_V1
         return job
 
-    def _persist_runtime_settings(self) -> None:
-        """Publish the resolved client settings before an external worker starts."""
-        self.settings.ensure_runtime_layout()
-        path = self.settings.runtime_root / "scheduler_settings.json"
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        with temporary.open("w", encoding="utf-8") as handle:
-            json.dump(self.settings.to_dict(), handle, indent=2, sort_keys=True)
-        temporary.replace(path)
-
     def submit(self, request: SubmitJobRequest | JobSpec | TrainingJob) -> TrainingJob:
-        self._persist_runtime_settings()
         if isinstance(request, TrainingJob):
             return self.store.submit_job(self._apply_backend_contract(request))
         if isinstance(request, JobSpec):
@@ -1190,6 +1180,9 @@ class SchedulerClient:
         vector_confidence = max(vector_confidences) if vector_confidences else 0.0
         confidence = round(max(graph_confidence, vector_confidence), 3)
         return {
+            "effective_backend": graph_context.get("effective_backend"),
+            "runner_contract": graph_context.get("runner_contract"),
+            "runtime_estimate": graph_context.get("runtime_estimate") or {"found": False, "reason": "insufficient evidence"},
             "hardware_context": graph_context.get("hardware_context"),
             "graph_evidence": graph_context.get("graph_evidence") or {"exact_profiles": [], "similar_profiles": [], "packed_profiles": []},
             "derived_diagnosis": graph_context.get("derived_diagnosis") or {"profile_symptoms": [], "optimization_targets": []},
@@ -1409,7 +1402,7 @@ class SchedulerClient:
             "Use conservative baseline-compatible models when evidence is low-confidence or required weights/packages are unavailable.",
         ]
         return _sanitize_agent_response({
-            "found": bool(options),
+            "found": any(option.get("evidence_refs") for option in options),
             "effective_backend": backend,
             "runner_contract": runner_contract,
             "backend_guidance": backend_guidance,
@@ -1424,8 +1417,7 @@ class SchedulerClient:
             ),
             "confidence": round(
                 max(
-                    [float(item.get("confidence") or 0.0) for item in options]
-                    + [float(backend_guidance.get("confidence") or 0.0)]
+                    [float(item.get("confidence") or 0.0) for item in options] or [0.0]
                 ),
                 3,
             ),

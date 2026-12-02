@@ -1,8 +1,9 @@
 import logging
 
 from utils.llm_caller import LLM
-from backend.backend_utils import PromptType
+from backend.backend_utils import PromptType, compile_prompt_to_md
 from utils.config_mcts import Config
+from localml_scheduler.adapters.codex_cli import run_codex
 
 logger = logging.getLogger("ml-master")
 
@@ -13,6 +14,16 @@ def r1_query(
     cfg:Config=None,
     **model_kwargs,
 ):
+    if cfg.agent.code.model == "gpt-6-luna":
+        if isinstance(prompt, str):
+            codex_prompt = prompt
+        elif isinstance(prompt, list):
+            codex_prompt = "\n\n".join(
+                f"{message['role'].upper()}:\n{message['content']}" for message in prompt
+            )
+        else:
+            codex_prompt = compile_prompt_to_md(prompt)
+        return run_codex(codex_prompt, cwd=cfg.workspace_dir).text
     llm = LLM(
         base_url=cfg.agent.code.base_url,
         api_key=cfg.agent.code.api_key,

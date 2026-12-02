@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 import json
@@ -25,10 +26,11 @@ from .script_introspection import (
     SCHEDULER_TOTAL_STEPS_PARAM_NAMES,
     WARMUP_STEPS_PARAM_NAMES,
     analyze_training_batch_contract,
-    detect_epoch_count,
+    introspect_training_script,
 )
 
 from ..execution.runner_protocol import RunnerContext
+from ..execution.credential_env import without_sensitive_environment
 from ..scheduler.telemetry import GpuTelemetrySample, NvidiaSmiTelemetrySampler
 from ..domain import (
     BatchProbeTrialResult,
@@ -40,6 +42,11 @@ from ..domain import (
     utc_now,
 )
 from ..profiling.runtime_probe import estimate_total_runtime_from_epoch_1
+
+# Executor's fail-closed import guard checks this protocol marker before it
+# admits generated code. The route below submits to candidate_runner_service
+# through the private socket and waits for a confirmed candidate process start.
+CANDIDATE_SOCKET_ROUTE_VERSION = 1
 
 _BATCH_OVERRIDE_VAR = "_MLEVOLVE_BATCH_SIZE_OVERRIDE"
 _EPOCH_COUNT_NAMES = {
@@ -55,43 +62,25 @@ _GRADIENT_ACCUMULATION_OVERRIDE_VAR = "_MLEVOLVE_GRADIENT_ACCUMULATION_OVERRIDE"
 _LEARNING_RATE_OVERRIDE_VAR = "_MLEVOLVE_LEARNING_RATE_OVERRIDE"
 _WARMUP_STEPS_OVERRIDE_VAR = "_MLEVOLVE_WARMUP_STEPS_OVERRIDE"
 _SCHEDULER_TOTAL_STEPS_OVERRIDE_VAR = "_MLEVOLVE_SCHEDULER_TOTAL_STEPS_OVERRIDE"
-_JOB_SEED_ENV_VAR = "MLEVOLVE_JOB_SEED"
-_STAGE_EPOCH_PATTERN = re.compile(r"\bstage\s*(\d+)\s+epoch\b", re.IGNORECASE)
+_NAUTILUS_SERVICE_ACCOUNT_TOKEN = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
 
 
-def _infer_planned_epochs(script_path: Path) -> int | None:
-    """Read a literal epoch budget from generated-script source when available."""
+def _signal_script_group(proc: subprocess.Popen, sig: int) -> None:
+    """Signal the isolated script group, including descendants holding its pipes."""
     try:
-        source = script_path.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    matches = re.findall(
-        r"(?:['\"](?:epochs|max_epochs|num_epochs)['\"]\s*:\s*|\b(?:epochs|max_epochs|num_epochs)\b(?:\s*:\s*[^=\n]+)?\s*=\s*)(\d+)",
-        source,
-        re.IGNORECASE,
-    )
-    for value in matches:
-        try:
-            return max(1, int(value))
-        except ValueError:
-            continue
-    return detect_epoch_count(source)
+        if os.name == "nt":
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.terminate()
+        else:
+            os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
 
 
 def _request_process_stop(proc: subprocess.Popen) -> None:
-    try:
-        if os.name == "nt":
-            proc.terminate()
-        else:
-            proc.send_signal(signal.SIGINT)
-    except (OSError, ValueError):
-        proc.terminate()
-
-
-def _candidate_python_executable(context: RunnerContext) -> str:
-    """Select an optional historical interpreter for the opaque candidate only."""
-    configured = context.job.config.runner_kwargs.get("candidate_python_executable")
-    return str(configured) if configured else (context.job.config.python_executable or sys.executable)
+    _signal_script_group(proc, signal.SIGINT)
 
 
 @dataclass(slots=True)
@@ -348,36 +337,6 @@ class _BatchOverrideTransformer(ast.NodeTransformer):
         return node
 
 
-class _LocalCheckpointLoadTransformer(ast.NodeTransformer):
-    """Preserve generated scripts' own checkpoint reloads on PyTorch 2.6+.
-
-    PyTorch changed ``torch.load`` to ``weights_only=True`` by default.  A
-    candidate's locally written training checkpoint commonly contains NumPy
-    scheduler state and therefore needs the legacy loader.  Restrict this
-    compatibility rewrite to direct ``torch.load(checkpoint_*)`` calls, which
-    are explicit local checkpoint reloads; unrelated model paths retain
-    PyTorch's safer default.
-    """
-
-    def visit_Call(self, node: ast.Call) -> ast.Call:
-        node = self.generic_visit(node)
-        if not (
-            isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "torch"
-            and node.func.attr == "load"
-            and node.args
-            and isinstance(node.args[0], ast.Name)
-            and "checkpoint" in node.args[0].id.lower()
-            and not any(keyword.arg == "weights_only" for keyword in node.keywords)
-        ):
-            return node
-        node.keywords.append(
-            ast.keyword(arg="weights_only", value=ast.Constant(value=False))
-        )
-        return node
-
-
 def _materialize_instrumented_script(
     script_path: Path, working_dir: Path
 ) -> InstrumentedScript:
@@ -393,34 +352,12 @@ def _materialize_instrumented_script(
     }
     transformer = _BatchOverrideTransformer(training_sites)
     module = transformer.visit(module)
-    module = _LocalCheckpointLoadTransformer().visit(module)
     ast.fix_missing_locations(module)
+    if not transformer.modified:
+        return InstrumentedScript(path=script_path, had_batch_rewrite=False)
+
     helper_module = ast.parse(
         "import os\n"
-        f"_MLEVOLVE_JOB_SEED = os.environ.get('{_JOB_SEED_ENV_VAR}')\n"
-        "if _MLEVOLVE_JOB_SEED is not None:\n"
-        "    try:\n"
-        "        _mlevolve_seed = int(_MLEVOLVE_JOB_SEED)\n"
-        "    except ValueError:\n"
-        "        _mlevolve_seed = None\n"
-        "    if _mlevolve_seed is not None:\n"
-        "        import random as _mlevolve_random\n"
-        "        _mlevolve_random.seed(_mlevolve_seed)\n"
-        "        try:\n"
-        "            import numpy as _mlevolve_numpy\n"
-        "            _mlevolve_numpy.random.seed(_mlevolve_seed)\n"
-        "        except Exception:\n"
-        "            pass\n"
-        "        try:\n"
-        "            import torch as _mlevolve_torch\n"
-        "            _mlevolve_torch.manual_seed(_mlevolve_seed)\n"
-        "            if _mlevolve_torch.cuda.is_available():\n"
-        "                _mlevolve_torch.cuda.manual_seed_all(_mlevolve_seed)\n"
-        "            _mlevolve_torch.backends.cudnn.benchmark = False\n"
-        "            _mlevolve_torch.backends.cudnn.deterministic = True\n"
-        "            _mlevolve_torch.use_deterministic_algorithms(True)\n"
-        "        except Exception:\n"
-        "            pass\n"
         f"{_BATCH_OVERRIDE_VAR} = os.environ.get('MLEVOLVE_BATCH_SIZE_OVERRIDE')\n"
         f"{_PROBE_MODE_VAR} = os.environ.get('MLEVOLVE_PROBE_MODE') == '1'\n"
         f"{_EPOCH_OVERRIDE_VAR} = int(os.environ['MLEVOLVE_PROBE_MAX_EPOCHS']) if os.environ.get('MLEVOLVE_PROBE_MAX_EPOCHS') else None\n"
@@ -428,20 +365,6 @@ def _materialize_instrumented_script(
         f"{_LEARNING_RATE_OVERRIDE_VAR} = os.environ.get('MLEVOLVE_LEARNING_RATE_OVERRIDE')\n"
         f"{_WARMUP_STEPS_OVERRIDE_VAR} = os.environ.get('MLEVOLVE_WARMUP_STEPS_OVERRIDE')\n"
         f"{_SCHEDULER_TOTAL_STEPS_OVERRIDE_VAR} = os.environ.get('MLEVOLVE_SCHEDULER_TOTAL_STEPS_OVERRIDE')\n"
-        "_MLEVOLVE_FORCE_NUM_WORKERS = int(os.environ['MLEVOLVE_FORCE_NUM_WORKERS']) if os.environ.get('MLEVOLVE_FORCE_NUM_WORKERS') else None\n"
-        "def _mlevolve_force_data_loader_workers():\n"
-        "    if _MLEVOLVE_FORCE_NUM_WORKERS is None:\n"
-        "        return\n"
-        "    try:\n"
-        "        from torch.utils.data import DataLoader\n"
-        "    except Exception:\n"
-        "        return\n"
-        "    _original_init = DataLoader.__init__\n"
-        "    def _safe_init(self, *args, **kwargs):\n"
-        "        kwargs['num_workers'] = _MLEVOLVE_FORCE_NUM_WORKERS\n"
-        "        return _original_init(self, *args, **kwargs)\n"
-        "    DataLoader.__init__ = _safe_init\n"
-        "_mlevolve_force_data_loader_workers()\n"
         "_MLEVOLVE_PROBE_MAX_TRAIN_BATCHES = int(os.environ['MLEVOLVE_PROBE_MAX_TRAIN_BATCHES']) if os.environ.get('MLEVOLVE_PROBE_MAX_TRAIN_BATCHES') else None\n"
         "def _mlevolve_apply_probe_limits():\n"
         "    if not _MLEVOLVE_PROBE_MODE or _MLEVOLVE_PROBE_MAX_TRAIN_BATCHES is None:\n"
@@ -495,7 +418,6 @@ def _materialize_instrumented_script(
 def _base_script_env(
     batch_size_override: int | None = None,
     *,
-    seed: int | None = None,
     gradient_accumulation_override: int | None = None,
     learning_rate_override: float | None = None,
     warmup_steps_override: int | None = None,
@@ -503,13 +425,11 @@ def _base_script_env(
     probe_mode: bool = False,
     probe_max_epochs: int | None = None,
     probe_max_train_batches: int | None = None,
-    force_num_workers: int | None = None,
 ) -> dict[str, str]:
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
-    if seed is not None:
-        env[_JOB_SEED_ENV_VAR] = str(int(seed))
-    else:
-        env.pop(_JOB_SEED_ENV_VAR, None)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [
+        str(Path(__file__).resolve().parents[2]), os.environ.get("PYTHONPATH"),
+    ]))
     if batch_size_override is not None:
         env["MLEVOLVE_BATCH_SIZE_OVERRIDE"] = str(int(batch_size_override))
     if gradient_accumulation_override is not None:
@@ -532,24 +452,7 @@ def _base_script_env(
         env["MLEVOLVE_PROBE_MAX_TRAIN_BATCHES"] = str(
             max(1, int(probe_max_train_batches))
         )
-    if force_num_workers is not None:
-        env["MLEVOLVE_FORCE_NUM_WORKERS"] = str(max(0, int(force_num_workers)))
-    else:
-        # Do not inherit an ambient override into a new experiment.  The
-        # candidate's own DataLoader setting is part of its executable design.
-        env.pop("MLEVOLVE_FORCE_NUM_WORKERS", None)
     return env
-
-
-def _effective_job_seed(context: RunnerContext) -> int | None:
-    """Return the scheduler job seed, falling back to the captured script seed."""
-    raw_seed = context.job.config.seed
-    if raw_seed is None:
-        raw_seed = context.job.metadata.get("random_seed")
-    try:
-        return int(raw_seed) if raw_seed is not None else None
-    except (TypeError, ValueError):
-        return None
 
 
 def _resolved_batch_size(context: RunnerContext) -> int | None:
@@ -647,7 +550,8 @@ def _parse_training_quality(
     if final_match is not None:
         best_metric = float(final_match.group(1))
         metric_name = "Final Validation Score"
-        direction = _metric_direction(metric_name, metric_maximize)
+        if direction is None:
+            direction = _metric_direction(metric_name, metric_maximize)
         if best_epoch is None:
             best_epoch = completed_epochs or None
     if completed_epochs == 0 and best_epoch is not None:
@@ -807,165 +711,74 @@ def _record_live_epoch_metric(
     context: RunnerContext, line: str, *, started_at: float
 ) -> None:
     """Persist a duration prediction as soon as a generated script ends an epoch."""
-    source = "mlevolve_stdout_epoch_marker"
-    if "MLEVOLVE_EPOCH_METRIC" in line:
-        payload_text = line.split("MLEVOLVE_EPOCH_METRIC", 1)[1].lstrip(" :")
-        try:
-            payload = json.loads(payload_text)
-            epoch = max(1, int(payload["epoch"]))
-            metric = float(payload["metric"])
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
-            return
-    else:
-        epoch_match = re.search(
-            r"\bepoch\s*[:#]?\s*(\d+)(?:\s*/\s*(\d+))?",
-            line,
-            re.IGNORECASE,
-        )
-        if epoch_match is None:
-            return
-        epoch = max(1, int(epoch_match.group(1)))
-        metric_match = re.search(
-            r"\b((?:val|valid|validation)[_\s-]*(?:score|metric|loss|accuracy|auc|f1|rmse|mae|mse))\s*[:=]\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)",
-            line,
-            re.IGNORECASE,
-        )
-        payload: dict[str, Any] = {
-            "epoch": epoch,
-            "metric_name": (
-                metric_match.group(1).strip().replace(" ", "_")
-                if metric_match is not None
-                else "validation_metric"
-            ),
-        }
-        if epoch_match.group(2) is not None:
-            payload["total_epochs"] = max(epoch, int(epoch_match.group(2)))
-        metric = float(metric_match.group(2)) if metric_match is not None else 0.0
-        source = "mlevolve_stdout_standard_epoch"
-
-    persisted_job = context.store.get_job(context.job.job_id)
-    persisted_metadata = dict(persisted_job.metadata if persisted_job is not None else {})
-    raw_epoch = epoch
-    stage_match = _STAGE_EPOCH_PATTERN.search(line)
-    stage_label = stage_match.group(1) if stage_match is not None else None
-    previous_stage = persisted_metadata.get("runtime_reported_stage")
-    previous_raw_epoch = persisted_metadata.get("runtime_reported_raw_epoch")
-    previous_completed_epoch = persisted_metadata.get("last_completed_epoch", 0)
     try:
-        previous_completed_epoch = max(0, int(previous_completed_epoch))
-    except (TypeError, ValueError):
-        previous_completed_epoch = 0
-    try:
-        previous_raw_epoch = int(previous_raw_epoch) if previous_raw_epoch is not None else None
-    except (TypeError, ValueError):
-        previous_raw_epoch = None
-    try:
-        stage_offset = max(0, int(persisted_metadata.get("runtime_stage_epoch_offset", 0)))
-    except (TypeError, ValueError):
-        stage_offset = 0
-    # Candidate scripts often print independent `Stage1 Epoch 1/...` and
-    # `Stage2 Epoch 1/...` counters.  The scheduler needs one monotonic
-    # counter for remaining-time and colocation accounting.  Detect an
-    # explicit stage transition (or a counter reset when no label exists) and
-    # carry the already completed epochs forward.
-    is_new_stage = (
-        (stage_label is not None and stage_label != previous_stage)
-        or (
-            stage_label is None
-            and previous_raw_epoch is not None
-            and raw_epoch < previous_raw_epoch
-        )
-    )
-    if is_new_stage:
-        stage_offset = previous_completed_epoch
-    epoch = stage_offset + raw_epoch
+        if "MLEVOLVE_EPOCH_METRIC" in line:
+            payload = json.loads(line.split("MLEVOLVE_EPOCH_METRIC", 1)[1].lstrip(" :"))
+        else:
+            match = re.search(r"\bEpoch\s+(\d+)(?:\s*/\s*(\d+))?\s*[:\s]", line, re.IGNORECASE)
+            metric_match = re.search(r"(?:valid(?:ation)?[_ ](?:rmse|loss|score)|val[_ ](?:rmse|loss|score))\s*[=:]\s*([\d.eE+-]+)", line, re.IGNORECASE)
+            if not match:
+                return
+            payload = {"epoch": int(match[1]), "metric": float(metric_match[1]) if metric_match else None}
+            if match[2] and not (context.job.max_epochs or context.job.config.max_epochs):
+                context.job.max_epochs = context.job.config.max_epochs = int(match[2])
+                context.store.save_job(context.job)
+        epoch = max(1, int(payload["epoch"]))
+        metric = float(payload["metric"]) if payload.get("metric") is not None else None
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return
 
     elapsed = max(0.001, time.time() - started_at)
     total_epochs = (
-        (persisted_job.max_epochs if persisted_job is not None else None)
-        or (persisted_job.config.max_epochs if persisted_job is not None else None)
-        or (
-            persisted_job.metadata.get("proposed_epochs")
-            if persisted_job is not None
-            else None
-        )
-        or (
-            persisted_job.metadata.get("planned_epochs")
-            if persisted_job is not None
-            else None
-        )
-        or context.job.max_epochs
+        context.job.max_epochs
         or context.job.config.max_epochs
         or context.job.metadata.get("proposed_epochs")
         or context.job.metadata.get("planned_epochs")
-        or payload.get("total_epochs")
     )
     try:
         total_epochs = max(epoch, int(total_epochs)) if total_epochs is not None else epoch
     except (TypeError, ValueError):
         total_epochs = epoch
     backend_name = str(context.job.metadata.get("placement_backend") or "exclusive")
+    if context.job.metadata.get("cooperative_trial"):
+        return
     existing = context.get_runtime_profile(backend_name=backend_name)
-    estimate = None
-    if context.job.runtime_probe.enabled:
-        observed_epoch_seconds = elapsed / float(epoch)
+    estimate = (
+        float(existing.estimated_total_runtime_seconds)
+        if existing is not None and existing.estimated_total_runtime_seconds is not None
+        else None
+    )
+    if estimate is None and context.job.runtime_probe.enabled:
         estimate = estimate_total_runtime_from_epoch_1(
             startup_seconds=0.0,
-            epoch_1_seconds=observed_epoch_seconds,
+            epoch_1_seconds=elapsed / float(epoch),
             total_epochs=int(total_epochs),
         )
         context.upsert_runtime_profile(
             backend_name=backend_name,
             strategy="epoch_1",
             startup_seconds=0.0,
-            epoch_1_seconds=observed_epoch_seconds,
+            epoch_1_seconds=elapsed / float(epoch),
             steps_per_epoch=None,
             avg_step_time_ms=None,
             estimated_total_runtime_seconds=estimate,
-            confidence=min(0.95, 0.75 + 0.05 * max(0, epoch - 1)),
-            source=source,
-            observations=(int(existing.observations) + 1) if existing is not None else 1,
+            confidence=0.75,
+            source="mlevolve_stdout_epoch_marker",
+            observations=1,
             metadata={"epoch": epoch, "metric_name": payload.get("metric_name")},
         )
 
-    heartbeat_at = utc_now()
-    previous_elapsed = persisted_metadata.get("runtime_live_elapsed_seconds")
-    try:
-        previous_elapsed_seconds = max(0.0, float(previous_elapsed))
-    except (TypeError, ValueError):
-        previous_elapsed_seconds = 0.0
-    epoch_seconds = max(0.001, elapsed - previous_elapsed_seconds)
-    history = list(persisted_metadata.get("runtime_epoch_timing_history") or [])
-    history.append(
-        {
-            "epoch": int(epoch),
-            "seconds": epoch_seconds,
-            "started_at": persisted_metadata.get("runtime_epoch_interval_finished_at"),
-            "finished_at": heartbeat_at,
-            "source": "mlevolve_stdout_epoch",
-        }
-    )
     remaining = max(0.0, float(estimate) - elapsed) if estimate is not None else None
+    heartbeat_at = utc_now()
     context.store.update_job(
         context.job.job_id,
         last_heartbeat_at=heartbeat_at,
         metadata_updates={
             "last_completed_epoch": epoch,
-            "planned_epochs": total_epochs,
-            "runtime_observed_epoch_seconds": elapsed / float(epoch),
-            "runtime_live_elapsed_seconds": elapsed,
-            "runtime_epoch_interval_started_at": persisted_metadata.get(
-                "runtime_epoch_interval_finished_at"
-            ),
-            "runtime_epoch_interval_finished_at": heartbeat_at,
-            "runtime_epoch_timing_history": history[-16:],
             "runtime_estimated_total_runtime_seconds": estimate,
             "runtime_remaining_runtime_seconds": remaining,
             "runtime_profile_strategy": "epoch_1" if estimate is not None else None,
             "runtime_profile_confidence": 0.75 if estimate is not None else None,
-            "runtime_reported_stage": stage_label,
-            "runtime_reported_raw_epoch": raw_epoch,
-            "runtime_stage_epoch_offset": stage_offset,
         },
     )
     context.control_hook.control_plane.write_heartbeat(
@@ -974,9 +787,9 @@ def _record_live_epoch_metric(
             epoch=epoch,
             global_step=0,
             phase="train",
-            metrics={str(payload.get("metric_name") or "validation_metric"): metric},
+            metrics={str(payload.get("metric_name") or "validation_metric"): metric} if metric is not None else {},
             last_safe_point="epoch",
-            message=source,
+            message="MLEVOLVE_EPOCH_METRIC",
             estimated_total_runtime_seconds=estimate,
             remaining_runtime_seconds=remaining,
             heartbeat_at=heartbeat_at,
@@ -1020,7 +833,6 @@ def _stream_script_process(
         if (
             remaining is not None
             and remaining <= 0
-            and proc.poll() is None
             and termination_deadline is None
         ):
             timed_out = True
@@ -1028,8 +840,8 @@ def _stream_script_process(
             deadline = time.time() + 2.0
             termination_deadline = deadline
             remaining = deadline - time.time()
-        elif remaining is not None and remaining <= 0 and proc.poll() is None:
-            proc.kill()
+        elif remaining is not None and remaining <= 0:
+            _signal_script_group(proc, signal.SIGKILL)
             deadline = time.time() + 0.1
             remaining = deadline - time.time()
         try:
@@ -1059,7 +871,7 @@ def _stream_script_process(
     try:
         proc.wait(timeout=0.1)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        _signal_script_group(proc, signal.SIGKILL)
         proc.wait(timeout=2.0)
     return "".join(stdout_lines), "".join(stderr_lines), timed_out
 
@@ -1105,7 +917,6 @@ def _run_probe_subprocess(
     script_path: Path,
     working_dir: Path,
     batch_size: int,
-    seed: int | None,
     timeout_seconds: int,
     poll_interval_seconds: float,
     device_index: int,
@@ -1129,11 +940,11 @@ def _run_probe_subprocess(
             bufsize=1,
             env=_base_script_env(
                 batch_size_override=batch_size,
-                seed=seed,
                 probe_mode=True,
                 probe_max_epochs=probe_max_epochs,
                 probe_max_train_batches=probe_max_train_batches,
             ),
+            start_new_session=os.name == "posix",
         )
 
         samples: list[GpuTelemetrySample] = []
@@ -1152,7 +963,7 @@ def _run_probe_subprocess(
                 _request_process_stop(proc)
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                _signal_script_group(proc, signal.SIGKILL)
                 proc.wait(timeout=2.0)
             fits = True
 
@@ -1165,6 +976,31 @@ def _run_probe_subprocess(
     return fits, samples, stdout_text, stderr_text
 
 
+def _require_isolated_candidate_execution(context: RunnerContext) -> None:
+    """Do not run an agent candidate in a scheduler worker with controller secrets."""
+    if (context.job.config.runner_kwargs.get("candidate_runner_socket")
+            or os.environ.get("LIGHTNING_V511_CAMPAIGN_ID")):
+        raise RuntimeError(
+            "agent candidate probe requires an isolated runner route; "
+            "the scheduler probe subprocess would inherit controller credentials"
+        )
+
+
+def _secretless_worker_process_options(context: RunnerContext) -> dict[str, Any]:
+    """Require a separate, credential-free GPU container before local execution."""
+    if context.settings.gpu_scheduler.scheduler_decision_mode != "adaptive_fifo_v511":
+        return {}
+    if os.environ.get("LIGHTNING_V511_SECRETLESS_GPU_WORKER") != "1":
+        raise RuntimeError("v5.1.1 local candidate requires a secretless GPU worker")
+    if without_sensitive_environment(os.environ) != dict(os.environ):
+        raise RuntimeError("secretless GPU worker contains a credential variable")
+    if _NAUTILUS_SERVICE_ACCOUNT_TOKEN.exists():
+        raise RuntimeError("secretless GPU worker has a Kubernetes service-account token")
+    if os.geteuid() != 0:
+        raise RuntimeError("secretless GPU worker cannot drop the candidate user")
+    return {"user": 1002, "group": 1002, "extra_groups": [], "start_new_session": True}
+
+
 def probe_mlevolve_script_job(
     context: RunnerContext,
     batch_size: int,
@@ -1172,10 +1008,15 @@ def probe_mlevolve_script_job(
     measure_steps: int,
 ) -> BatchProbeTrialResult:
     """Probe a candidate batch size for a raw MLEvolve script."""
+    _require_isolated_candidate_execution(context)
     kwargs = context.job.config.runner_kwargs
     script_path = Path(kwargs["script_path"]).resolve()
     working_dir = Path(kwargs["working_dir"]).resolve()
-    python_executable = _candidate_python_executable(context)
+    python_executable = (
+        kwargs.get("candidate_python_executable")
+        or context.job.config.python_executable
+        or sys.executable
+    )
     instrumented = _materialize_instrumented_script(script_path, working_dir)
 
     if not instrumented.had_batch_rewrite:
@@ -1199,7 +1040,6 @@ def probe_mlevolve_script_job(
         script_path=instrumented.path,
         working_dir=working_dir,
         batch_size=int(batch_size),
-        seed=_effective_job_seed(context),
         timeout_seconds=timeout_seconds,
         poll_interval_seconds=poll_interval_seconds,
         device_index=context.settings.gpu_scheduler.device_index,
@@ -1231,32 +1071,45 @@ def probe_mlevolve_script_job(
 
 def run_mlevolve_script_job(context: RunnerContext) -> dict[str, Any]:
     """Run one generated MLEvolve script and persist an ExecutionResult payload."""
+    v511_runner_started_ns = (time.monotonic_ns()
+                              if os.environ.get("LIGHTNING_V511_CAMPAIGN_ID") else None)
     kwargs = context.job.config.runner_kwargs
+    candidate_socket = kwargs.get("candidate_runner_socket")
+    if not candidate_socket:
+        if os.environ.get("LIGHTNING_V511_CAMPAIGN_ID") and not hasattr(context, "settings"):
+            raise RuntimeError("v5.1.1 agent candidate requires an isolated runner")
+        local_process_options = _secretless_worker_process_options(context)
+        if os.environ.get("LIGHTNING_V511_CAMPAIGN_ID") and not local_process_options:
+            raise RuntimeError("v5.1.1 agent candidate requires an isolated runner")
+    else:
+        local_process_options = {}
+    if candidate_socket and not kwargs.get("candidate_run_root"):
+        raise RuntimeError("isolated runner socket requires a candidate run root")
     script_path = Path(kwargs["script_path"]).resolve()
     working_dir = Path(kwargs["working_dir"]).resolve()
     result_path = Path(kwargs["result_path"]).resolve()
     configured_timeout = kwargs.get("timeout")
     timeout = int(configured_timeout) if configured_timeout is not None else None
-    python_executable = _candidate_python_executable(context)
-
-    epoch_budget = (
-        context.job.max_epochs
-        or context.job.config.max_epochs
-        or context.job.metadata.get("proposed_epochs")
-        or context.job.metadata.get("planned_epochs")
-        or _infer_planned_epochs(script_path)
+    python_executable = (
+        kwargs.get("candidate_python_executable")
+        or context.job.config.python_executable
+        or sys.executable
     )
-    try:
-        epoch_budget = int(epoch_budget) if epoch_budget is not None else None
-    except (TypeError, ValueError):
-        epoch_budget = None
-    if epoch_budget is not None and epoch_budget > 0:
-        context.job.max_epochs = epoch_budget
-        context.job.config.max_epochs = epoch_budget
-        context.job.metadata["planned_epochs"] = epoch_budget
+    planned_epochs = (
+        context.job.max_epochs or context.job.config.max_epochs
+        or context.job.metadata.get("planned_epochs")
+        or introspect_training_script(script_path.read_text()).get("proposed_epochs")
+    )
+    if planned_epochs is not None:
+        context.job = context.store.get_job(context.job.job_id) or context.job
+        context.job.max_epochs = context.job.config.max_epochs = int(planned_epochs)
+        context.job.metadata["planned_epochs"] = int(planned_epochs)
         context.store.save_job(context.job)
 
-    instrumented = _materialize_instrumented_script(script_path, working_dir)
+    instrumented = (
+        InstrumentedScript(path=script_path, had_batch_rewrite=False)
+        if candidate_socket else _materialize_instrumented_script(script_path, working_dir)
+    )
     executable_script = instrumented.path
     batch_size_override = (
         _resolved_batch_size(context) if instrumented.had_batch_rewrite else None
@@ -1265,44 +1118,86 @@ def run_mlevolve_script_job(context: RunnerContext) -> dict[str, Any]:
         context.job.metadata.get("training_parameter_resolution") or {}
     )
 
-    start_time = time.time()
-    proc = subprocess.Popen(
-        [python_executable, "-u", str(executable_script)],
-        cwd=str(working_dir),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-        env=_base_script_env(
-            batch_size_override=batch_size_override,
-            seed=_effective_job_seed(context),
-            gradient_accumulation_override=parameter_resolution.get(
-                "gradient_accumulation_steps"
-            ),
-            learning_rate_override=parameter_resolution.get("learning_rate"),
-            warmup_steps_override=parameter_resolution.get("warmup_steps"),
-            scheduler_total_steps_override=parameter_resolution.get(
-                "scheduler_total_steps"
-            ),
-        ),
-    )
-
     exc_type: str | None = None
     exc_info: dict[str, Any] = {}
     exc_stack: list[tuple[str, int, str, str]] = []
     stdout = ""
     stderr = ""
+    candidate_cancelled = False
+    if candidate_socket:
+        from ..execution.candidate_runner_service import submit_candidate
 
-    stdout, stderr, timed_out = _stream_script_process(
-        proc, context, started_at=start_time, timeout=timeout
-    )
-    exec_time = time.time() - start_time
+        run_root = Path(kwargs["candidate_run_root"]).resolve(strict=True)
+        relative_script = executable_script.relative_to(run_root)
+        if timeout is None or timeout <= 0:
+            raise ValueError("isolated candidate requires a positive timeout")
+        node_id = context.job.metadata.get("node_id")
+        if not isinstance(node_id, str) or not re.fullmatch(r"[0-9a-f]{32}", node_id):
+            raise ValueError("isolated candidate requires a 32-character node ID")
+        started: list[int] = []
+        isolated = submit_candidate(
+            Path(candidate_socket), node_id, str(relative_script),
+            timeout_seconds=timeout, on_started=started.append,
+            cancel_requested=lambda: context.control_hook.control_plane.read_command(
+                context.job.job_id
+            ).action == "cancel",
+        )
+        if len(started) != 1:
+            raise RuntimeError("isolated candidate did not confirm a Python process start")
+        stdout, stderr = isolated.stdout, isolated.stderr
+        timed_out = isolated.timed_out
+        candidate_cancelled = isolated.cancelled
+        candidate_returncode = isolated.exit_code
+        exec_time = isolated.elapsed_seconds
+        exc_info.update({"candidate_started": True, "candidate_pid": started[0]})
+    else:
+        start_time = time.time()
+        proc = subprocess.Popen(
+            [python_executable, "-u", str(executable_script)],
+            cwd=str(working_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env={**_base_script_env(
+                batch_size_override=batch_size_override,
+                gradient_accumulation_override=parameter_resolution.get(
+                    "gradient_accumulation_steps"
+                ),
+                learning_rate_override=parameter_resolution.get("learning_rate"),
+                warmup_steps_override=parameter_resolution.get("warmup_steps"),
+                scheduler_total_steps_override=parameter_resolution.get(
+                    "scheduler_total_steps"
+                ),
+            ), **({
+                "MLEVOLVE_SCHEDULER_RUNTIME_ROOT": str(context.settings.runtime_root),
+                "MLEVOLVE_SCHEDULER_JOB_ID": context.job.job_id,
+                "PYTHONPATH": os.pathsep.join(filter(None, [str(Path(__file__).resolve().parents[2]), os.environ.get("PYTHONPATH")])),
+            } if context.job.metadata.get("cooperative_trial") else {})},
+            **{"start_new_session": os.name == "posix", **local_process_options},
+        )
+        stdout, stderr, timed_out = _stream_script_process(
+            proc, context, started_at=start_time, timeout=timeout
+        )
+        exec_time = time.time() - start_time
+        candidate_returncode = proc.returncode
+    if context.job.metadata.get("cooperative_trial"):
+        from ..domain import JobStatus
+        from ..execution.control import PauseRequested, CancelRequested
+        current = context.store.get_job(context.job.job_id)
+        if current is not None and current.status == JobStatus.PAUSED:
+            raise PauseRequested(current.status_reason)
+        if current is not None and current.status == JobStatus.CANCELLED:
+            raise CancelRequested(current.status_reason)
     if timed_out:
         exc_type = "TimeoutError"
-    elif proc.returncode != 0:
-        exc_type, exc_info, exc_stack = _parse_exception(
+    elif candidate_cancelled:
+        exc_type = "CandidateCancelled"
+    elif candidate_returncode != 0:
+        exc_type, parsed_info, exc_stack = _parse_exception(
             stderr, working_dir, executable_script
         )
+        exc_info.update(parsed_info)
 
     output: list[str] = []
     if stdout:
@@ -1334,7 +1229,7 @@ def run_mlevolve_script_job(context: RunnerContext) -> dict[str, Any]:
         metric_maximize=context.job.metadata.get("metric_maximize"),
     )
     try:
-        if exc_type is None:
+        if exc_type is None and not context.job.metadata.get("cooperative_trial"):
             _calibrate_runtime_profile(
                 context, exec_time=exec_time, training_summary=training_summary
             )
@@ -1365,11 +1260,15 @@ def run_mlevolve_script_job(context: RunnerContext) -> dict[str, Any]:
         "exc_stack": exc_stack,
         "training_summary": training_summary,
     }
+    if v511_runner_started_ns is not None:
+        result["v511_source_sha256"] = sha256(script_path.read_bytes()).hexdigest()
+        result["v511_runner_started_monotonic_ns"] = v511_runner_started_ns
+        result["v511_terminal_monotonic_ns"] = time.monotonic_ns()
     _write_json_atomic(result_path, result)
     return {
         "reason": "mlevolve script executed",
         "execution_result_path": str(result_path),
-        "candidate_returncode": proc.returncode,
+        "candidate_returncode": candidate_returncode,
         "candidate_exc_type": exc_type,
         "batch_size_override": batch_size_override,
         "training_parameter_resolution": parameter_resolution,

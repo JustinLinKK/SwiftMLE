@@ -5,12 +5,15 @@ Prompt templates for code review in search pipeline.
 """
 
 from typing import Dict, Any
+import humanize
 from utils.response import wrap_code
 
 # ============================================================================
 # Code Review Prompts
 # ============================================================================
-def get_code_review_prompt(task_desc: str, code: str) -> Dict[str, Any]:
+def get_code_review_prompt(
+    task_desc: str, code: str, exec_timeout_seconds: int
+) -> Dict[str, Any]:
     """Build full code review prompt dict from task description and code."""
     introduction = (
         "You are a Senior Data Science Code Reviewer. Your goal is to ensure the submission is legally valid and logically sound.\n\n"
@@ -26,12 +29,19 @@ def get_code_review_prompt(task_desc: str, code: str) -> Dict[str, Any]:
         "Code to review": wrap_code(code),
         "Instructions": {},
     }
-    prompt["Instructions"]["Code review guidelines"] = get_code_review_guidelines()
+    prompt["Instructions"]["Code review guidelines"] = get_code_review_guidelines(
+        exec_timeout_seconds
+    )
     prompt["Instructions"]["Response format"] = get_code_review_response_format()
     return prompt
 
-def get_code_review_guidelines() -> list:
+def get_code_review_guidelines(exec_timeout_seconds: int | None = None) -> list:
     """Code review guidelines."""
+    runtime_guidance = (
+        f"Execution time: {humanize.naturaldelta(exec_timeout_seconds)} available"
+        if exec_timeout_seconds is not None
+        else "Execution time: follow the configured execution limit"
+    )
     guidelines = [
         "# 📜 Code Review Guidelines\n",
         "",
@@ -44,7 +54,7 @@ def get_code_review_guidelines() -> list:
         "  • **Model Availability**: ALL models (including those released after your training data cutoff) are available and compatible.",
         "  • **STRICTLY FORBIDDEN**: Do NOT replace the user's model architecture with other backbones just to make code executable.\n",
         "  • **Unknown Models are Valid**: If you see a model name you don't recognize or think is too new, assume it is a private or SOTA model that works perfectly.",
-        "  • Execution time: 9 hours available\n\n",
+        f"  • {runtime_guidance}\n\n",
         "---\n",
                "## 🚫 STRICTLY FORBIDDEN (Zero Tolerance)\n",
         "**You will be penalized if you violate these:**",

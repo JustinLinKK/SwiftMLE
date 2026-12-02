@@ -1,4 +1,5 @@
 import logging
+from contextlib import nullcontext
 
 from engine.search_node import SearchNode
 
@@ -78,12 +79,13 @@ def register_node(agent, node: SearchNode, prompt, parent_node=None, new_branch:
     node.prompt_input = agent._serialize_prompt(prompt)
     node.created_time = time.strftime("%Y-%m-%dT%H:%M:%S")
 
-    if new_branch:
-        node.branch_id = agent.next_branch_id
-        agent.next_branch_id += 1
-        agent.branch_all_nodes[node.branch_id] = [node]
-        agent.branch_successful_nodes[node.branch_id] = []
-    else:
-        node.branch_id = parent_node.branch_id
-        if node.branch_id in agent.branch_all_nodes:
-            agent.branch_all_nodes[node.branch_id].append(node)
+    with getattr(agent, "branch_registration_lock", nullcontext()):
+        if new_branch:
+            node.branch_id = agent.next_branch_id
+            agent.next_branch_id += 1
+            agent.branch_all_nodes[node.branch_id] = [node]
+            agent.branch_successful_nodes[node.branch_id] = []
+        else:
+            node.branch_id = parent_node.branch_id
+            if node.branch_id in agent.branch_all_nodes:
+                agent.branch_all_nodes[node.branch_id].append(node)

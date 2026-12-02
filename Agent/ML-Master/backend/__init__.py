@@ -3,6 +3,7 @@ from . import  backend_openai , backend_qwen
 from .backend_utils import FunctionSpec, OutputType, PromptType, compile_prompt_to_md
 from backend.call import r1_query, gpt_query
 from utils.config_mcts import Config
+from localml_scheduler.adapters.codex_cli import run_codex
 logger = logging.getLogger("ml-master")
 
 
@@ -63,6 +64,21 @@ def query(
         logger.info(f"user: {user_message}", extra={"verbose": True})
     if func_spec:
         logger.info(f"function spec: {func_spec.to_dict()}", extra={"verbose": True})
+
+    if model == "gpt-6-luna":
+        sections = ["Use only the supplied prompt; do not inspect files or call tools."]
+        if system_message:
+            sections.append(f"SYSTEM:\n{system_message}")
+        if user_message:
+            sections.append(f"USER:\n{user_message}")
+        if func_spec:
+            sections.append(f"Return a JSON object for {func_spec.name}: {func_spec.description}")
+        result = run_codex(
+            "\n\n".join(sections),
+            schema=func_spec.json_schema if func_spec else None,
+            cwd=cfg.workspace_dir,
+        )
+        return result.data if func_spec else result.text
 
     provider = determine_provider(model)
     query_func = provider_to_query_func[provider]

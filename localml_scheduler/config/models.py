@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 import hashlib
+import math
 import sys
 import warnings
 
@@ -21,6 +22,7 @@ from ..redis_cache import RedisCacheSettings
 SCHEDULER_MODE_PARALLEL_TIME_AWARE = "parallel_time_aware"
 SCHEDULER_DECISION_MODE_BASELINE = "baseline"
 SCHEDULER_DECISION_MODE_BACKEND_AWARED = "backend_awared"
+SCHEDULER_DECISION_MODE_V511 = "adaptive_fifo_v511"
 PREDICTION_MODE_BRANCH_PROFILE = "branch_profile"
 PREDICTION_MODE_ML_PREDICTOR = "ml_predictor"
 
@@ -62,10 +64,11 @@ def normalize_scheduler_decision_mode(value: str | None) -> str:
     if normalized not in {
         SCHEDULER_DECISION_MODE_BASELINE,
         SCHEDULER_DECISION_MODE_BACKEND_AWARED,
+        SCHEDULER_DECISION_MODE_V511,
     }:
         raise ValueError(
             f"Unsupported scheduler_decision_mode: {value}. "
-            "Expected baseline or backend_awared."
+            "Expected baseline, backend_awared, or adaptive_fifo_v511."
         )
     return normalized
 
@@ -95,7 +98,7 @@ class GpuMemorySettings:
     """Memory safety gates for time-aware admission, never placement scores."""
 
     gpu_vram_gib: float | None = None
-    predicted_budget_fraction: float = 0.85
+    predicted_budget_fraction: float = 0.90
     live_admission_stop_fraction: float = 0.90
     live_admission_resume_fraction: float = 0.85
     admission_average_window_seconds: float = 10.0
@@ -255,9 +258,7 @@ class SourceTrialRankingSettings:
     schema_version: int = 2
     policy: str = "pareto"
     ready_window_size: int = 10
-    # None means that admission is bounded by live resource evidence, never by
-    # a fixed count of concurrent jobs.
-    max_group_size: int | None = None
+    max_group_size: int = 2
     amortization_factor: float = 3.0
     estimated_setup_seconds: float = 0.0
     require_live_trial_for_unknown: bool = True
@@ -281,10 +282,11 @@ class SourceTrialRankingSettings:
         if self.policy != "pareto":
             raise ValueError("source_trial_ranking.policy must be pareto")
         self.ready_window_size = max(2, int(self.ready_window_size))
-        if self.max_group_size is not None:
-            self.max_group_size = int(self.max_group_size)
-            if self.max_group_size < 2:
-                raise ValueError("source_trial_ranking.max_group_size must be at least 2")
+        self.max_group_size = int(self.max_group_size)
+        if self.max_group_size != 2:
+            raise ValueError(
+                "source_trial_ranking.max_group_size currently supports only 2"
+            )
         self.amortization_factor = float(self.amortization_factor)
         self.estimated_setup_seconds = float(self.estimated_setup_seconds)
         if self.amortization_factor < 0:
@@ -388,7 +390,18 @@ class DecisionReplaySettings:
 @dataclass(slots=True)
 class ColocationSettings:
     min_gain: float = 1.0
-    trial_epochs: int = 2
+    trial_epochs: int = 1
+    cold_start_gain_margin: float = 0.03
+    cold_start_max_incumbent_slowdown_fraction: float = 0.50
+    cold_start_prepare_timeout_seconds: float = 120.0
+    cold_start_window_min_seconds: float = 1.0
+    cold_start_window_timeout_min_seconds: float = 15.0
+    cold_start_window_timeout_max_seconds: float = 120.0
+    cold_start_trial_timeout_seconds: float = 600.0
+    cold_start_measurement_epoch_limit: int = 2
+    cold_start_retry_cooldown_seconds: float = 30.0
+    cold_start_max_group_attempts: int = 2
+    cold_start_max_attempts: int = 3
     trial_decision_timeout_seconds: float = 30.0
     trial_evidence_timeout_min_seconds: float = 300.0
     trial_evidence_timeout_max_seconds: float = 1800.0
@@ -402,6 +415,32 @@ class ColocationSettings:
     def __post_init__(self) -> None:
         self.min_gain = float(self.min_gain)
         self.trial_epochs = int(self.trial_epochs)
+        self.cold_start_gain_margin = float(self.cold_start_gain_margin)
+        self.cold_start_max_incumbent_slowdown_fraction = float(self.cold_start_max_incumbent_slowdown_fraction)
+        if not math.isfinite(self.cold_start_max_incumbent_slowdown_fraction) or not 0 <= self.cold_start_max_incumbent_slowdown_fraction < 1:
+            raise ValueError("colocation.cold_start_max_incumbent_slowdown_fraction must be finite in [0, 1)")
+        if not 0 <= self.cold_start_gain_margin < 1:
+            raise ValueError("colocation.cold_start_gain_margin must be in [0, 1)")
+        for name in (
+            "cold_start_prepare_timeout_seconds", "cold_start_window_min_seconds",
+            "cold_start_window_timeout_min_seconds", "cold_start_window_timeout_max_seconds",
+            "cold_start_trial_timeout_seconds", "cold_start_retry_cooldown_seconds",
+        ):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"colocation.{name} must be finite and positive")
+            setattr(self, name, value)
+        if self.cold_start_window_timeout_max_seconds < self.cold_start_window_timeout_min_seconds:
+            raise ValueError("colocation cold-start window timeout maximum must be at least the minimum")
+        if self.cold_start_trial_timeout_seconds < max(
+            self.cold_start_prepare_timeout_seconds, self.cold_start_window_timeout_max_seconds
+        ):
+            raise ValueError("colocation cold-start trial timeout must cover preparation and a window")
+        for name in ("cold_start_max_group_attempts", "cold_start_max_attempts", "cold_start_measurement_epoch_limit"):
+            value = int(getattr(self, name))
+            if value < 1:
+                raise ValueError(f"colocation.{name} must be at least 1")
+            setattr(self, name, value)
         self.trial_decision_timeout_seconds = float(self.trial_decision_timeout_seconds)
         self.trial_evidence_timeout_min_seconds = float(
             self.trial_evidence_timeout_min_seconds
@@ -455,6 +494,15 @@ class ColocationSettings:
         return {
             "min_gain": self.min_gain,
             "trial_epochs": self.trial_epochs,
+            "cold_start_gain_margin": self.cold_start_gain_margin,
+            "cold_start_max_incumbent_slowdown_fraction": self.cold_start_max_incumbent_slowdown_fraction,
+            **{name: getattr(self, name) for name in (
+                "cold_start_prepare_timeout_seconds", "cold_start_window_min_seconds",
+                "cold_start_window_timeout_min_seconds", "cold_start_window_timeout_max_seconds",
+                "cold_start_trial_timeout_seconds", "cold_start_retry_cooldown_seconds",
+                "cold_start_max_group_attempts", "cold_start_max_attempts",
+                "cold_start_measurement_epoch_limit",
+            )},
             "trial_decision_timeout_seconds": self.trial_decision_timeout_seconds,
             "trial_evidence_timeout_min_seconds": self.trial_evidence_timeout_min_seconds,
             "trial_evidence_timeout_max_seconds": self.trial_evidence_timeout_max_seconds,
@@ -627,34 +675,30 @@ class BaselineCacheSettings:
 @dataclass(slots=True)
 class PredictionSettings:
     mode: str = PREDICTION_MODE_BRANCH_PROFILE
-    require_ml_prediction: bool = False
     registry_path: str | None = None
-    v32_source_root: str | None = None
-    v32_artifact_path: str | None = None
-    v32_capture_device: str = "cpu"
-    v32_async_source_capture: bool = False
-    conversion_timeout_seconds: float = 15.0
+    student_release_path: str | None = None
+    student_model_path: str | None = None
+    conversion_timeout_seconds: float = 90.0
+    conversion_max_rss_mb: int = 4096
     cache_size: int = 1024
+    cpu_threads: int = 1
     test_override_enabled: bool = False
     test_model_path: str | None = None
 
     def __post_init__(self) -> None:
         self.mode = normalize_prediction_mode(self.mode)
-        self.require_ml_prediction = bool(self.require_ml_prediction)
-        self.v32_async_source_capture = bool(self.v32_async_source_capture)
+        if self.student_model_path and not self.student_release_path:
+            raise ValueError("student_model_path requires student_release_path")
         self.conversion_timeout_seconds = max(
             0.1, float(self.conversion_timeout_seconds)
         )
+        self.conversion_max_rss_mb = int(self.conversion_max_rss_mb)
+        if self.conversion_max_rss_mb <= 0:
+            raise ValueError("conversion_max_rss_mb must be positive")
         self.cache_size = max(1, int(self.cache_size))
-        self.v32_capture_device = str(self.v32_capture_device or "cpu").strip().lower()
-        if self.v32_capture_device not in {"cpu", "cuda"}:
-            raise ValueError("v32_capture_device must be 'cpu' or 'cuda'")
+        self.cpu_threads = max(1, int(self.cpu_threads))
         if not self.test_override_enabled:
             self.test_model_path = None
-        if bool(self.v32_source_root) != bool(self.v32_artifact_path):
-            raise ValueError(
-                "v32_source_root and v32_artifact_path must be configured together"
-            )
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any] | None) -> "PredictionSettings":
@@ -675,15 +719,14 @@ class PredictionSettings:
     def to_dict(self) -> dict[str, Any]:
         return {
             "mode": self.mode,
-            "require_ml_prediction": self.require_ml_prediction,
             "ml": {
                 "registry_path": self.registry_path,
-                "v32_source_root": self.v32_source_root,
-                "v32_artifact_path": self.v32_artifact_path,
-                "v32_capture_device": self.v32_capture_device,
-                "v32_async_source_capture": self.v32_async_source_capture,
+                "student_release_path": self.student_release_path,
+                "student_model_path": self.student_model_path,
                 "source_conversion_timeout_seconds": self.conversion_timeout_seconds,
+                "conversion_max_rss_mb": self.conversion_max_rss_mb,
                 "cache_size": self.cache_size,
+                "cpu_threads": self.cpu_threads,
                 "test_override_enabled": self.test_override_enabled,
                 "test_model_path": self.test_model_path,
             },
@@ -926,24 +969,51 @@ class SchedulerSubmissionDefaults:
 
 
 @dataclass(slots=True)
-class GpuSchedulerSettings:
-    """The single production policy: incremental, slowdown-verified placement.
+class FeedbackLatencySettings:
+    """Opt-in v4 research policy; request semantics live on job metadata."""
+    enabled: bool = False
+    min_gain_seconds: float = 1.0
+    max_queued_age_seconds: float = 1800.0
+    allow_zero_overhead: bool = False
+    phase_model_ttl_seconds: float = 3600.0
+    bracket_admission_mode: str = "recovery_regret"
 
-    The scheduler starts one anchor, considers one newcomer at a time, and
-    keeps an addition only when measured/predicted drain-time gain passes
-    ``colocation.min_gain``. VRAM is solely a hard admission constraint.
+    def __post_init__(self):
+        if self.bracket_admission_mode not in {"nominal", "recovery_regret"}:
+            raise ValueError("feedback_latency.bracket_admission_mode must be nominal or recovery_regret")
+        for name in ("enabled", "allow_zero_overhead"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"feedback_latency.{name} must be boolean")
+        for name in ("min_gain_seconds", "max_queued_age_seconds", "phase_model_ttl_seconds"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not math.isfinite(float(value)) or float(value) <= 0:
+                raise ValueError(f"feedback_latency.{name} must be positive and finite")
+            setattr(self, name, float(value))
+
+    def to_dict(self):
+        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+
+
+@dataclass(slots=True)
+class GpuSchedulerSettings:
+    """Incremental placement, with opt-in v4 request-latency admission.
+
+    Cooperative admission starts one anchor and considers one newcomer at a
+    time. V3 bounds incumbent slowdown; opt-in v4 scores request completion
+    with an uncertainty-aware gate for a single bracket. VRAM is a hard limit.
     """
 
     enabled: bool = True
     mode: str = SCHEDULER_MODE_PARALLEL_TIME_AWARE
     scheduler_decision_mode: str = SCHEDULER_DECISION_MODE_BASELINE
+    v511_campaign_id: str | None = None
     packing_backend: str = "mps_process"
     exclusive_fallback_enabled: bool = True
     mps_unavailable_policy: str = "exclusive"
     parallel_job_cap: int | None = None
     priority_window_size: int = 8
-    oldest_window_size: int = 4
-    starvation_timeout_seconds: float = 1800.0
+    oldest_window_size: int = 4  # Legacy config compatibility; no age-based candidate window.
+    starvation_timeout_seconds: float = 1800.0  # Reporting threshold only; no admission override.
     device_index: int = 0
     fallback_cooldown_seconds: int = 900
     batch_probe_enabled: bool = True
@@ -960,6 +1030,7 @@ class GpuSchedulerSettings:
         default_factory=SourceTrialRankingSettings
     )
     colocation: ColocationSettings = field(default_factory=ColocationSettings)
+    feedback_latency: FeedbackLatencySettings = field(default_factory=FeedbackLatencySettings)
     exclusive_probe: ExclusiveProbeSettings = field(
         default_factory=ExclusiveProbeSettings
     )
@@ -974,6 +1045,13 @@ class GpuSchedulerSettings:
         self.scheduler_decision_mode = normalize_scheduler_decision_mode(
             self.scheduler_decision_mode
         )
+        if self.scheduler_decision_mode == SCHEDULER_DECISION_MODE_V511:
+            if (not self.enabled or not isinstance(self.v511_campaign_id, str)
+                    or not self.v511_campaign_id.strip()
+                    or "/" in self.v511_campaign_id or ".." in self.v511_campaign_id):
+                raise ValueError("v5.1.1 requires an enabled scheduler and a distinct campaign ID")
+            if type(self.parallel_job_cap) is not int or not 1 <= self.parallel_job_cap <= 6:
+                raise ValueError("v5.1.1 requires an explicit one-to-six infrastructure cap")
         self.packing_backend = normalize_packing_backend(self.packing_backend)
         self.mps_unavailable_policy = (
             str(self.mps_unavailable_policy or "exclusive")
@@ -1022,6 +1100,10 @@ class GpuSchedulerSettings:
             self.colocation = ColocationSettings()
         if isinstance(self.colocation, dict):
             self.colocation = ColocationSettings.from_dict(self.colocation)
+        if self.feedback_latency is None:
+            self.feedback_latency = FeedbackLatencySettings()
+        if isinstance(self.feedback_latency, dict):
+            self.feedback_latency = FeedbackLatencySettings(**self.feedback_latency)
         if self.exclusive_probe is None:
             self.exclusive_probe = ExclusiveProbeSettings()
         if isinstance(self.exclusive_probe, dict):
@@ -1089,6 +1171,7 @@ class GpuSchedulerSettings:
             "enabled": self.enabled,
             "mode": self.mode,
             "scheduler_decision_mode": self.scheduler_decision_mode,
+            "v511_campaign_id": self.v511_campaign_id,
             "packing_backend": self.packing_backend,
             "exclusive_fallback_enabled": self.exclusive_fallback_enabled,
             "mps_unavailable_policy": self.mps_unavailable_policy,
@@ -1110,6 +1193,7 @@ class GpuSchedulerSettings:
             "batch_options": self.batch_options.to_dict(),
             "source_trial_ranking": self.source_trial_ranking.to_dict(),
             "colocation": self.colocation.to_dict(),
+            "feedback_latency": self.feedback_latency.to_dict(),
             "exclusive_probe": self.exclusive_probe.to_dict(),
             "submission_defaults": self.submission_defaults.to_dict(),
             "mps": self.mps.to_dict(),
@@ -1124,7 +1208,7 @@ class SchedulerConfig:
     command_poll_limit: int = 100
     aging_interval_seconds: float = 180.0
     aging_priority_increment: int = 1
-    enable_priority_aging: bool = True
+    enable_priority_aging: bool = False  # Legacy field; admission uses static priority only.
     preempt_check_interval_seconds: float = 0.5
     baseline_cache: BaselineCacheSettings | dict[str, Any] = field(
         default_factory=BaselineCacheSettings

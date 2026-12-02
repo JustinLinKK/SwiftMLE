@@ -1,5 +1,9 @@
+import csv
 import logging
+import math
+import re
 import time
+from pathlib import Path
 from typing import cast
 
 from llm import FunctionSpec, query
@@ -10,6 +14,7 @@ from utils.response import wrap_code
 from engine.validation import call_validate, _validate_submission_with_retry, validate_submission_content_quality
 from agents import data_leakage_agent
 from agents.triggers import should_check_data_leakage
+from localml_scheduler.adapters.codex_cli import CodexInvocationError
 
 logger = logging.getLogger("MLEvolve")
 
@@ -96,6 +101,8 @@ def determine_metric_direction(agent) -> None:
             logger.info("=" * 80)
             return
 
+        except CodexInvocationError:
+            raise
         except Exception as e:
             logger.warning(f"Attempt {attempt}/{max_retries} failed: {e}")
             if attempt < max_retries:
@@ -114,8 +121,12 @@ def get_review_func_spec(use_memory: bool) -> FunctionSpec:
     properties = {
         "is_bug": {
             "type": "boolean",
-            "description": "true if the output log shows that the execution failed or has some bug, otherwise false. "
-                           "Focus only on actual execution errors, exceptions, or crashes.",
+            "description": "true only for a concrete execution, submission, metric, data-contract, or training-logic bug. A low score or flat learning curve alone is poor quality, not a bug.",
+        },
+        "bug_type": {
+            "type": "string",
+            "enum": ["none", "execution_failure", "invalid_submission", "invalid_metric", "data_contract", "training_logic", "poor_quality"],
+            "description": "Use poor_quality when the only concern is weak validation performance. Set is_bug to false in that case.",
         },
         "summary": {
             "type": "string",
@@ -125,7 +136,7 @@ def get_review_func_spec(use_memory: bool) -> FunctionSpec:
                            "Focus on observations only — do not include suggestions for improvement.",
         },
         "metric": {
-            "type": "number",
+            "type": ["number", "null"],
             "description": "If the code ran successfully, report the value of the validation metric. Otherwise, leave it null.",
         },
         "lower_is_better": {
@@ -133,7 +144,7 @@ def get_review_func_spec(use_memory: bool) -> FunctionSpec:
             "description": "true if the metric should be minimized (i.e. a lower metric value is better, such as with MSE), false if the metric should be maximized (i.e. a higher metric value is better, such as with accuracy).",
         },
     }
-    required = ["is_bug", "summary", "metric", "lower_is_better"]
+    required = ["is_bug", "bug_type", "summary", "metric", "lower_is_better"]
     if use_memory:
         properties["code_summary"] = {
             "type": "string",
@@ -155,6 +166,7 @@ def _build_introduction(agent) -> str:
         "You should determine if there were any bugs as well as report the empirical findings.\n\n"
         "You MUST respond with a JSON object containing ALL of the following fields:\n"
         "- \"is_bug\": (boolean) true if execution failed or has bugs, false otherwise. Must be a JSON boolean (true/false), NOT a string.\n"
+        "- \"bug_type\": (string) one of none, execution_failure, invalid_submission, invalid_metric, data_contract, training_logic, poor_quality. Weak scores or flat learning alone are poor_quality, not bugs.\n"
         "- \"summary\": (string) A concise 2-3 sentence summary of the execution outcome.\n"
         "- \"metric\": (number or null) The validation metric value as a raw JSON number (e.g. 0.9995), NOT a string. If failed, use null.\n"
         "- \"lower_is_better\": (boolean) true if the metric should be minimized, false if maximized. Must be a JSON boolean (true/false), NOT a string.\n"
@@ -166,6 +178,28 @@ def _build_introduction(agent) -> str:
         )
     intro += "\nDo NOT omit any field."
     return intro
+
+
+def _public_sample_review_context(agent) -> str | None:
+    """Give the reviewer the actual public submission size when it is one row."""
+    data_dir = getattr(agent.cfg, "data_dir", None)
+    if data_dir is None:
+        return None
+    sample_path = Path(data_dir) / "sample_submission.csv"
+    try:
+        with sample_path.open(newline="", encoding="utf-8") as stream:
+            rows = csv.DictReader(stream)
+            if not rows.fieldnames or next(rows, None) is None or next(rows, None) is not None:
+                return None
+    except (OSError, UnicodeError, csv.Error):
+        return None
+    return (
+        "The supplied public sample_submission.csv has exactly one test row. "
+        "A one-row submission is expected for this public test and does not by itself mean "
+        "that the candidate omitted test examples. Inspect the code for per-image inference "
+        "and use the deterministic submission validator for format. The hidden test size "
+        "is unknown; do not infer it from this public sample."
+    )
     
 
 
@@ -182,6 +216,16 @@ def _check_submission_file(agent, node: SearchNode) -> bool:
     return correct_path.exists()
 
 
+def _competition_id_from_config(cfg) -> str:
+    exp_id = getattr(cfg, "exp_id", None)
+    if isinstance(exp_id, str) and exp_id.strip():
+        return exp_id.strip()
+    relative_data_dir = Path(cfg.data_dir).relative_to(Path(cfg.dataset_dir))
+    if not relative_data_dir.parts:
+        raise ValueError("data_dir must identify a competition within dataset_dir")
+    return relative_data_dir.parts[0]
+
+
 def _save_code_summary(agent, node: SearchNode, response: dict):
     use_memory = getattr(agent.acfg, "use_global_memory", False)
     if not use_memory:
@@ -195,9 +239,73 @@ def _save_code_summary(agent, node: SearchNode, response: dict):
         node.code_summary = None
 
 
-def _determine_buggy(node: SearchNode, response: dict, has_csv_submission: bool):
+def _check_reviewed_submission(agent, node: SearchNode, response: dict, has_csv_submission: bool) -> bool | None:
+    """Ask the format checker before accepting a reviewer's invalid-submission claim."""
+    metric = response.get("metric")
+    if not (
+        response.get("is_bug")
+        and response.get("bug_type") == "invalid_submission"
+        and node.exc_type is None
+        and has_csv_submission
+        and isinstance(metric, (int, float))
+        and not isinstance(metric, bool)
+        and math.isfinite(metric)
+    ):
+        return None
+    submission_path = agent.cfg.workspace_dir / "submission" / f"submission_{node.id}.csv"
+    try:
+        status, res = call_validate(
+            exp_id=_competition_id_from_config(agent.cfg),
+            submission_path=submission_path,
+        )
+    except Exception as exc:
+        logger.warning("Node %s: format checker could not verify review: %s", node.id, exc)
+        return None
+    if not status or not isinstance(res, dict) or not isinstance(res.get("is_valid"), bool):
+        return None
+    if res["is_valid"]:
+        logger.warning("Node %s: format checker refuted invalid-submission review", node.id)
+    return res["is_valid"]
+
+
+def _determine_buggy(
+    node: SearchNode,
+    response: dict,
+    has_csv_submission: bool,
+    submission_format_valid: bool | None = None,
+):
     failure_reasons = []
-    if response["is_bug"]:
+    metric = response.get("metric")
+    # A reviewer can invent a source-level defect after successful execution.
+    # For comparative claims such as "uses `wrong()` instead of `right()`",
+    # require the alleged wrong code to occur in the actual candidate source.
+    summary = response.get("summary") or ""
+    alleged_code = re.search(r"`([^`]+)`\s+(?:instead of|rather than)\s+`[^`]+`", summary)
+    unsupported_source_claim = (
+        response.get("bug_type") == "training_logic"
+        and alleged_code is not None
+        and alleged_code.group(1) not in (node.code or "")
+    )
+    quality_only = (
+        (response.get("bug_type") == "poor_quality" or unsupported_source_claim)
+        and node.exc_type is None
+        and has_csv_submission
+        and isinstance(metric, (int, float))
+        and not isinstance(metric, bool)
+        and math.isfinite(metric)
+    )
+    if unsupported_source_claim and quality_only:
+        logger.warning("Node %s: reviewer alleged code absent from candidate source; keeping measured metric", node.id)
+    verified_submission = (
+        response.get("bug_type") == "invalid_submission"
+        and submission_format_valid is True
+        and node.exc_type is None
+        and has_csv_submission
+        and isinstance(metric, (int, float))
+        and not isinstance(metric, bool)
+        and math.isfinite(metric)
+    )
+    if response["is_bug"] and not (quality_only or verified_submission):
         failure_reasons.append("execution error detected")
     if node.exc_type is not None:
         failure_reasons.append(f"exception raised: {node.exc_type}")
@@ -212,7 +320,7 @@ def _determine_buggy(node: SearchNode, response: dict, has_csv_submission: bool)
 
 
 def _validate_format_with_retry(agent, node: SearchNode):
-    exp_id = agent.cfg.exp_name.split("_")[2]
+    exp_id = _competition_id_from_config(agent.cfg)
     submission_path = agent.cfg.workspace_dir / "submission" / f"submission_{node.id}.csv"
 
     status, res = _validate_submission_with_retry(
@@ -249,7 +357,7 @@ def _validate_format_with_retry(agent, node: SearchNode):
 
 
 def _validate_format_simple(agent, node: SearchNode):
-    exp_id = agent.cfg.exp_name.split("_")[2]
+    exp_id = _competition_id_from_config(agent.cfg)
     submission_path = agent.cfg.workspace_dir / "submission" / f"submission_{node.id}.csv"
 
     status, res = call_validate(exp_id=exp_id, submission_path=submission_path)
@@ -388,6 +496,9 @@ def run(agent, node: SearchNode, exec_result: ExecutionResult) -> SearchNode:
                 "Implementation": wrap_code(node.code),
                 "Execution output": wrap_code(node.term_out, lang=""),
             }
+            public_sample_context = _public_sample_review_context(agent)
+            if public_sample_context:
+                prompt["Public test contract"] = public_sample_context
 
             response = cast(
                 dict,
@@ -424,7 +535,10 @@ def run(agent, node: SearchNode, exec_result: ExecutionResult) -> SearchNode:
 
             node.analysis = response["summary"]
             _save_code_summary(agent, node, response)
-            _determine_buggy(node, response, has_csv_submission)
+            submission_format_valid = _check_reviewed_submission(
+                agent, node, response, has_csv_submission
+            )
+            _determine_buggy(node, response, has_csv_submission, submission_format_valid)
 
             if not node.is_buggy:
                 _validate_format_with_retry(agent, node)
@@ -442,6 +556,8 @@ def run(agent, node: SearchNode, exec_result: ExecutionResult) -> SearchNode:
             _save_to_global_memory(agent, node)
 
             return node
+        except CodexInvocationError:
+            raise
         except Exception as e:
             logger.warning(f"[parse] tool call failed: {e}")
             continue

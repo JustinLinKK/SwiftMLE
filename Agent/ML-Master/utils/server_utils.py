@@ -1,11 +1,12 @@
 import requests
 import logging
+import os
 import time
 import random
 logger = logging.getLogger("ml-master")
 
 server_url_list = [
-"http://127.0.0.1:5001",
+f"http://127.0.0.1:{int(os.getenv('GRADING_SERVER_PORT', '5001'))}",
 ]
 
 
@@ -53,7 +54,7 @@ def call_validate(exp_id, submission_path, timeout=60, max_retries=3):
                 response_json = response.json()
                 if "error" in response_json:
                     logger.error(f"Server returned error: {response.text}")
-                    return False, response_json['details']
+                    return False, response_json.get("details") or response_json["error"]
                 else:
                     return True, response_json
             else:

@@ -19,6 +19,11 @@ from ..prediction import JobPredictionError, MLVramPredictor
 from .planning_repository import PlanningRepository
 
 
+# A ranking heuristic inspired by the release's measured-busy material-change
+# criterion. It is not calibrated predictive confidence or GPU/SM capacity.
+COOPERATIVE_BUSY_GROUP_WIDTH_PP = 5.0
+
+
 @dataclass(frozen=True, slots=True)
 class BatchOptionEstimate:
     job_id: str
@@ -36,6 +41,7 @@ class ResourceEstimator:
     def __init__(self, settings: SchedulerSettings, repository: PlanningRepository):
         self.settings = settings
         self.repository = repository
+        self._memory_sources: dict[str, str] = {}
         self.ml_predictor = (
             MLVramPredictor(settings.prediction, repository.hardware_profile()) if settings.prediction.mode == PREDICTION_MODE_ML_PREDICTOR else None
         )
@@ -49,6 +55,143 @@ class ResourceEstimator:
             else float(self.repository.hardware_profile().total_vram_mb or 0.0)
         )
         return total_mb * float(memory.predicted_budget_fraction)
+
+    def predicted_busy_percent(self, job: TrainingJob, batch_size: int | None = None) -> float | None:
+        """Validated student NVML busy is a ranking hint, never GPU capacity."""
+        from math import isfinite
+        predictor = self.ml_predictor
+        method = getattr(predictor, "predict_busy_indicator_options", None)
+        if not callable(method):
+            method = getattr(predictor, "predict_busy_percent_options", None)
+        if not getattr(predictor, "available", False) or not callable(method):
+            return None
+        batch = self.resolved_batch_size(job) if batch_size is None else int(batch_size)
+        try:
+            value = float(method(job, [batch])[batch])
+        except (JobPredictionError, ValueError, TypeError, KeyError):
+            return None
+        return value if isfinite(value) and 0.0 <= value <= 100.0 else None
+
+    def busy_rank(self, job: TrainingJob, *, prefer_high: bool, batch_size: int | None = None) -> tuple[bool, float]:
+        """Tie-break with known busy before unknown; do not treat missing as idle."""
+        busy = self.predicted_busy_percent(job, batch_size)
+        return (busy is None, (-busy if prefer_high else busy) if busy is not None else 0.0)
+
+    def predicted_epoch_cost(self, job: TrainingJob, batch_size: int | None = None) -> float | None:
+        """Relative cost hint; never insert into seconds-based timing evidence."""
+        from math import isfinite
+        predictor = self.ml_predictor
+        method = getattr(predictor, "predict_epoch_cost_options", None)
+        if not getattr(predictor, "available", False) or not callable(method):
+            return None
+        batch = self.resolved_batch_size(job) if batch_size is None else int(batch_size)
+        try:
+            value = float(method(job, [batch])[batch])
+        except (JobPredictionError, ValueError, TypeError, KeyError):
+            return None
+        return value if isfinite(value) and value > 0 else None
+
+    def predicted_remaining_cost(self, job: TrainingJob, batch_size: int | None = None) -> float | None:
+        epoch_cost = self.predicted_epoch_cost(job, batch_size)
+        return self._remaining_work_cost(job, epoch_cost)
+
+    @staticmethod
+    def _remaining_work_cost(job: TrainingJob, epoch_cost: float | None) -> float | None:
+        from math import isfinite
+        if epoch_cost is None:
+            return None
+        try:
+            total = job.max_epochs or job.config.max_epochs
+            remaining = max(0, int(total) - max(0, int(job.metadata.get("last_completed_epoch", 0))))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        value = epoch_cost * remaining
+        return value if isfinite(value) else None
+
+    def cooperative_work_ranks(
+        self, jobs: list[TrainingJob], *, prefer_high: bool,
+        required_jobs: list[TrainingJob] | None = None,
+    ) -> dict[str, tuple] | None:
+        """Rank a feasible candidate set using one shared relative-work scale.
+
+        Sort busy hints first, then greedily form groups anchored at the first
+        (maximum for anchors, minimum for additions) busy value in each group.
+        Every member is strictly less than five percentage points from that
+        fixed extreme. This avoids a nontransitive pairwise epsilon comparator.
+        Active members must have matching profiles but do not define candidate
+        groups. Callers must filter memory/compatibility before invoking this.
+        """
+        profiles = {job.job_id: self.predicted_profile(job)
+                    for job in [*(required_jobs or []), *jobs]}
+        if not jobs or not all(profiles.values()):
+            return None
+        if len({(profile["artifact_sha256"], profile["hardware"])
+                for profile in profiles.values()}) != 1:
+            return None
+        ordered = sorted(jobs, key=lambda job: (
+            (-1 if prefer_high else 1) * float(profiles[job.job_id]["busy_indicator"]), job.job_id))
+        ranks, group, extreme = {}, -1, None
+        for job in ordered:
+            profile = profiles[job.job_id]
+            busy = float(profile["busy_indicator"])
+            if extreme is None or abs(busy - extreme) >= COOPERATIVE_BUSY_GROUP_WIDTH_PP:
+                group += 1
+                extreme = busy
+            step_cost = float(profile["step_cost"])
+            remaining = self._remaining_work_cost(job, float(profile["epoch_cost"]))
+            ranks[job.job_id] = (group, -step_cost if prefer_high else step_cost,
+                                 remaining is None, remaining if remaining is not None else 0.0)
+        return ranks
+
+    def workload_rank(self, job: TrainingJob, *, prefer_high: bool, batch_size: int | None = None) -> tuple:
+        """Heavy idle anchor / light joining job, then shorter remaining work.
+
+        Both hints come from the same selected hardware student. Unknown hints
+        sort after known ones and are never interpreted as zero work. Callers
+        append measured-time/explicit-priority/stable-ID fallbacks.
+        """
+        cost = self.predicted_remaining_cost(job, batch_size)
+        return (*self.busy_rank(job, prefer_high=prefer_high, batch_size=batch_size),
+                cost is None, cost if cost is not None else 0.0)
+
+    def cooperative_busy_ranks(self, jobs, *, prefer_high, required_jobs=None):
+        """Only the strict busy-band ordinal is used by default admission.
+
+        The previous relative-work ranker remains a research helper. Its work
+        and remaining-cost values never precede original FIFO in this policy.
+        """
+        ranks = self.cooperative_work_ranks(jobs, prefer_high=prefer_high, required_jobs=required_jobs)
+        return None if ranks is None else {name: (rank[0],) for name, rank in ranks.items()}
+
+    def predicted_profile(self, job: TrainingJob, batch_size: int | None = None) -> dict | None:
+        """A virtual, hardware-bound profile; missing data stays unknown."""
+        from math import isfinite
+        predictor = self.ml_predictor
+        method = getattr(predictor, "predict_profile_options", None)
+        if not getattr(predictor, "available", False) or not callable(method):
+            return None
+        batch = self.resolved_batch_size(job) if batch_size is None else int(batch_size)
+        try:
+            profile = dict(method(job, [batch])[batch])
+            if (profile["batch_size"] != batch
+                    or not isinstance(profile["artifact_sha256"], str) or not profile["artifact_sha256"]
+                    or not isinstance(profile["hardware"], str) or not profile["hardware"]
+                    or profile["kind"] != "predicted_workload"
+                    or profile["job_signature"] != (job.packing.signature or job.job_id)):
+                return None
+            for name in ("step_cost", "epoch_cost", "avg_vram_mib", "peak_vram_mib"):
+                if not isfinite(float(profile[name])) or float(profile[name]) <= 0:
+                    return None
+            busy = float(profile["busy_indicator"])
+            if not isfinite(busy) or not 0 <= busy <= 100:
+                return None
+            return profile
+        except (JobPredictionError, ValueError, TypeError, KeyError):
+            return None
+
+    def _record_memory_source(self, job, source):
+        self._memory_sources[job.job_id] = source
+        job.metadata["vram_prediction_source"] = source
 
     def resolved_batch_size(self, job: TrainingJob) -> int:
         return BatchResolution.resolved_batch_size(job)
@@ -70,20 +213,6 @@ class ResourceEstimator:
         if self._has_positive_runtime(exact_profile):
             return True
         return self.predicted_remaining_runtime_seconds(job, backend_name=backend_name) is not None
-
-    def has_observed_runtime(self, job: TrainingJob, backend_name: str) -> bool:
-        """Return whether a persisted profile already supplies epoch time.
-
-        This deliberately does not call the machine-learning predictor.  The
-        placement planner uses it to recognize a cold queue before deciding
-        whether it is safe to enumerate every queued candidate.
-        """
-        seconds, _source, _confidence = self._seconds_per_epoch(
-            job,
-            self.resolved_batch_size(job),
-            backend_name,
-        )
-        return seconds is not None and seconds > 0.0
 
     def predicted_remaining_runtime_seconds(self, job: TrainingJob, *, backend_name: str) -> float | None:
         if job.metadata.get("runtime_remaining_runtime_seconds") is not None:
@@ -139,11 +268,13 @@ class ResourceEstimator:
         ml_epoch_predictions: dict[int, float] = {}
         if self.ml_predictor is not None:
             try:
-                ml_predictions = self.ml_predictor.predict_avg_vram_options(job, batch_sizes)
+                ml_predictions = ({} if getattr(self.ml_predictor, "uses_predicted_profiles", False)
+                                  or getattr(self.ml_predictor, "requires_branch_memory", False)
+                                  else self.ml_predictor.predict_avg_vram_options(job, batch_sizes))
             except JobPredictionError:
                 ml_predictions = {}
             epoch_predictor = getattr(self.ml_predictor, "predict_seconds_per_epoch_options", None)
-            if callable(epoch_predictor):
+            if callable(epoch_predictor) and not getattr(self.ml_predictor, "requires_measured_runtime", False):
                 try:
                     ml_epoch_predictions = epoch_predictor(job, batch_sizes)
                 except JobPredictionError:
@@ -160,29 +291,14 @@ class ResourceEstimator:
             )
             if memory_mb <= 0:
                 continue
-            measured_seconds, measured_source, measured_confidence = self._seconds_per_epoch(
-                job, batch_size, backend_name
-            )
-            if measured_seconds is not None and measured_seconds > 0:
-                # A runtime profile or batch observation is direct evidence for
-                # this hardware and takes precedence over cold-start inference.
-                seconds_per_epoch, runtime_source, confidence = (
-                    measured_seconds,
-                    measured_source,
-                    measured_confidence,
-                )
-            elif int(batch_size) in ml_epoch_predictions:
+            if int(batch_size) in ml_epoch_predictions:
                 seconds_per_epoch, runtime_source, confidence = (
                     float(ml_epoch_predictions[int(batch_size)]),
                     "ml_predictor",
                     None,
                 )
             else:
-                seconds_per_epoch, runtime_source, confidence = (
-                    measured_seconds,
-                    measured_source,
-                    measured_confidence,
-                )
+                seconds_per_epoch, runtime_source, confidence = self._seconds_per_epoch(job, batch_size, backend_name)
             if seconds_per_epoch is None or seconds_per_epoch <= 0:
                 continue
             source = runtime_source if runtime_source == memory_source else f"{memory_source}+{runtime_source}"
@@ -254,6 +370,11 @@ class ResourceEstimator:
         *,
         ml_predictions: dict[int, float] | None = None,
     ) -> tuple[float, str]:
+        if getattr(self.ml_predictor, "uses_predicted_profiles", False):
+            value = self.estimate_avg_vram_mb(job, batch_size, backend_name)
+            return value, self._memory_sources.get(job.job_id, "branch_profile")
+        if getattr(self.ml_predictor, "requires_branch_memory", False):
+            ml_predictions = {}  # Released predictions never replace branch memory admission.
         if ml_predictions is not None and int(batch_size) in ml_predictions:
             return float(ml_predictions[int(batch_size)]), "ml_predictor"
         if ml_predictions is None and self.ml_predictor is not None:
@@ -465,9 +586,6 @@ class ResourceEstimator:
         backend_name: str,
     ) -> RuntimeProfile | None:
         """Reuse timing only for the same workflow branch and model family."""
-        # Search mode controls prompt/context behavior, not whether an explicitly
-        # enabled scheduler may reuse its measured branch profile.  Only a true
-        # baseline run is intentionally excluded from scheduler-derived timing.
         if str(job.metadata.get("experiment_mode") or "") == "baseline":
             return None
         workflow_id = str(job.workflow_id or job.metadata.get("workflow_id") or "")
@@ -522,6 +640,26 @@ class ResourceEstimator:
         return self.estimate_avg_vram_mb(job, self.resolved_batch_size(job), backend_name) > 0.0
 
     def estimate_avg_vram_mb(self, job: TrainingJob, batch_size: int, backend_name: str) -> float:
+        if getattr(self.ml_predictor, "uses_predicted_profiles", False):
+            # Exact observations win; family/scaled profiles do not displace a
+            # source-specific prediction for a novel agent-generated model.
+            for backend in dict.fromkeys((backend_name, "exclusive")):
+                observation = self.repository.get_batch_size_observation(
+                    model_key=self.model_key(job), shape_signature=self.shape_signature(job),
+                    hardware_key=self.repository.hardware_key(), backend_name=backend,
+                    batch_size=int(batch_size))
+                if observation and observation.avg_vram_mb is not None and observation.avg_vram_mb > 0:
+                    self._record_memory_source(job, "branch_profile")
+                    return float(observation.avg_vram_mb)
+            profile = self.predicted_profile(job, batch_size)
+            if profile is not None:
+                self._record_memory_source(job, "predicted_profile")
+                return float(profile["avg_vram_mib"])
+            self._record_memory_source(job, "branch_profile")
+            return self._estimate_branch_avg_vram_mb(job, batch_size, backend_name)
+        if getattr(self.ml_predictor, "requires_branch_memory", False):
+            job.metadata["vram_prediction_source"] = "branch_profile"
+            return self._estimate_branch_avg_vram_mb(job, batch_size, backend_name)
         if self.ml_predictor is not None:
             try:
                 value = self.ml_predictor.predict_avg_vram_mb(job, batch_size)
@@ -587,7 +725,22 @@ class ResourceEstimator:
             batch_size=batch_size,
         )
         if observation and observation.peak_vram_mb is not None:
+            self._record_memory_source(job, "branch_profile")
             return float(observation.peak_vram_mb)
+
+        if getattr(self.ml_predictor, "uses_predicted_profiles", False):
+            if backend_name != "exclusive":
+                exact = self.repository.get_batch_size_observation(
+                    model_key=self.model_key(job), shape_signature=self.shape_signature(job),
+                    hardware_key=hardware.hardware_key, backend_name="exclusive", batch_size=int(batch_size))
+                if exact and exact.peak_vram_mb is not None and exact.peak_vram_mb > 0:
+                    self._record_memory_source(job, "branch_profile")
+                    return float(exact.peak_vram_mb)
+            profile = self.predicted_profile(job, batch_size)
+            if profile is not None:
+                self._record_memory_source(job, "predicted_profile")
+                return float(profile["peak_vram_mib"])
+            self._record_memory_source(job, "branch_profile")
 
         related = self.repository.list_batch_size_observations(
             model_key=self.model_key(job),
@@ -622,6 +775,8 @@ class ResourceEstimator:
         return 0.0
 
     def predicted_group_vram_mb(self, jobs: list[TrainingJob], *, backend_name: str) -> float:
+        if getattr(self.ml_predictor, "uses_predicted_profiles", False):
+            return sum(self.estimate_peak_vram_mb(job, self.resolved_batch_size(job), backend_name) for job in jobs)
         return sum(self.estimate_avg_vram_mb(job, self.resolved_batch_size(job), backend_name) for job in jobs)
 
     def prediction_metadata(self, job_id: str) -> dict[str, str | None]:
@@ -631,6 +786,6 @@ class ResourceEstimator:
                 "vram_prediction_error": None,
             }
         return {
-            "vram_prediction_source": self.ml_predictor.last_sources.get(job_id, "branch_profile"),
+            "vram_prediction_source": self._memory_sources.get(job_id, self.ml_predictor.last_sources.get(job_id, "branch_profile")),
             "vram_prediction_error": self.ml_predictor.last_errors.get(job_id),
         }

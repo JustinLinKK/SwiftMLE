@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import argparse
 
-from utils.seed import set_global_seed
-
-from ..backend_mode import normalize_runtime_backend
 from ..observability.events import EventLogger
 from ..observability.logging_utils import setup_scheduler_logger
 from ..profiling.batch_probe import run_batch_probe_preflight
@@ -14,6 +11,7 @@ from ..config import SchedulerSettings
 from ..storage.log_store import SchedulerLogStore
 from ..storage.state_store import StateStore
 from .control import CancelRequested, EarlyStopRequested, PauseRequested
+from .trial_control import configure_trial_memory
 from .worker_runtime import (
     create_runner_context,
     load_runtime_settings,
@@ -24,17 +22,6 @@ from .worker_runtime import (
 )
 
 
-def _runtime_backend_name(job: object) -> str:
-    """Use the scheduler-selected transport when recording worker lifecycle events."""
-    metadata = getattr(job, "metadata", {})
-    if not isinstance(metadata, dict):
-        return "exclusive"
-    selected = metadata.get("placement_backend") or metadata.get("effective_backend")
-    if not selected:
-        return "exclusive"
-    return normalize_runtime_backend(selected)
-
-
 def _run_job(runtime_root: str, job_id: str) -> int:
     settings = load_runtime_settings(runtime_root)
     store = StateStore(settings)
@@ -43,13 +30,12 @@ def _run_job(runtime_root: str, job_id: str) -> int:
     context, job = create_runner_context(settings, store, event_logger, job_id)
     if context is None or job is None:
         raise KeyError(f"Unknown job_id: {job_id}")
-    backend_name = _runtime_backend_name(job)
+    backend_name = str(job.metadata.get("placement_backend") or "exclusive")
     mark_job_started(settings, store, event_logger, job_id, backend_name=backend_name)
 
-    if job.config.seed is not None:
-        set_global_seed(int(job.config.seed))
-
     try:
+        if job.config.runner_target != "localml_scheduler.adapters.mlevolve_runner:run_mlevolve_script_job":
+            configure_trial_memory(context)
         context.job = run_batch_probe_preflight(context)
         result = resolve_runner(context)(context)
     except PauseRequested:

@@ -4,7 +4,7 @@ from typing import Any, List, Tuple
 from llm import compile_prompt_to_md, generate
 from engine.search_node import SearchNode
 from agents.coder import plan_and_code_query
-from utils.response import extract_plan_from_diff_response, wrap_code
+from utils.response import extract_plan_from_diff_response, is_valid_python_script, wrap_code
 from agents.prompts import (
     ROBUSTNESS_GENERALIZATION_STRATEGY,
     get_internet_clarification,
@@ -213,7 +213,13 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
 
                     patcher = SearchReplacePatcher()
                     updated_code, count = patcher.apply_patch(response, current_code, strict=False)
-                    if count > 0 and updated_code and updated_code != current_code:
+                    patch_is_executable = bool(updated_code) and is_valid_python_script(updated_code)
+                    patch_has_markers = bool(updated_code) and any(
+                        marker in updated_code
+                        for marker in ("<<<<<<< SEARCH", "< SEARCH", ">>>>>>> REPLACE", "> REPLACE")
+                    )
+                    if (count > 0 and updated_code != current_code
+                            and patch_is_executable and not patch_has_markers):
                         current_code = updated_code
                         total_applied += count
 
@@ -239,7 +245,13 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
                         )
                         break
                     else:
-                        if has_incomplete_block and (count > 0 or total_applied > 0):
+                        if count > 0 and (not patch_is_executable or patch_has_markers):
+                            retry_note = (
+                                "Your previous diff produced invalid Python or unresolved SEARCH/REPLACE markers. "
+                                "No part of that diff was accepted. Start from the CURRENT code and provide "
+                                "only complete, valid SEARCH/REPLACE blocks."
+                            )
+                        elif has_incomplete_block and (count > 0 or total_applied > 0):
                             retry_note = (
                                 "Your previous diff output appears truncated/incomplete (missing closing '>>>>>>> REPLACE'). "
                                 f"I have already applied {total_applied} patch(es) to the code. "

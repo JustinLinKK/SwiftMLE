@@ -1,7 +1,9 @@
 """configuration and setup utils"""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
+import os
+import re
 from pathlib import Path
 from typing import Hashable, cast
 import datetime
@@ -46,7 +48,6 @@ class DecayConfig:
 @dataclass
 class SearchConfig:
     max_debug_depth: int
-    debug_prob: float
     num_drafts: int
     metric_improvement_threshold: float
     back_debug_depth: int
@@ -59,7 +60,6 @@ class SearchConfig:
     topk_stagnation_threshold: int
     top_candidates_size: int
     stagnation_window: int
-    num_gpus: int
     explore_switch_start: float
     explore_switch_end: float
     min_exploration_weight: float
@@ -92,11 +92,11 @@ class AgentConfig:
     branch_fusion_trigger_prob: float
     max_fusion_drafts: int
     use_global_memory: bool
-    memory_similarity_threshold: float
     memory_embedding_device: str
     memory_embedding_model_path: str
     search: SearchConfig
     decay: DecayConfig
+    target_wall_seconds: int | None = None
     use_diff_mode: bool = True
     use_stepwise_generation: bool = True
     use_evolution: bool = True
@@ -108,7 +108,7 @@ class AgentConfig:
 @dataclass
 class ExecConfig:
     timeout: int
-    agent_file_name: str
+    max_parallel_run: int = 3
 
 
 @dataclass
@@ -117,11 +117,6 @@ class ColdstartConfig:
     task_json_path: str
     model_json_path: str
     description: str
-
-
-@dataclass
-class InitSolutionConfig:
-    use: bool = False
 
 
 @dataclass
@@ -154,7 +149,6 @@ class Config(Hashable):
     coldstart: ColdstartConfig
 
     use_grading_server: bool = True
-    init_solution: InitSolutionConfig = field(default_factory=InitSolutionConfig)
 
 
 def _get_next_logindex(dir: Path) -> int:
@@ -170,15 +164,33 @@ def _get_next_logindex(dir: Path) -> int:
     return max_index + 1
 
 
+def _discard_obsolete_fields(cfg):
+    """Accept archived configs while dropping fields that never affected execution."""
+    obsolete = (
+        ("exec", "agent_file_name"),
+        ("agent", "memory_similarity_threshold"),
+        ("agent.search", "debug_prob"),
+        ("agent.search", "num_gpus"),
+        ("", "init_solution"),
+    )
+    for section_path, key in obsolete:
+        section = OmegaConf.select(cfg, section_path) if section_path else cfg
+        if section is not None and key in section:
+            del section[key]
+            logger.warning("Ignoring obsolete config term %s", f"{section_path}.{key}".lstrip("."))
+    return cfg
+
+
 def _load_cfg(
-    path: Path = Path(__file__).parent / "config.yaml", use_cli_args=True
+    path: Path | None = None, use_cli_args=True
 ) -> Config:
+    path = Path(path or os.environ.get("MLEVOLVE_CONFIG_FILE") or Path(__file__).parent / "config.yaml")
     cfg = OmegaConf.load(path)
     if use_cli_args:
         cfg = OmegaConf.merge(cfg, OmegaConf.from_cli())
-    return cfg
+    return _discard_obsolete_fields(cfg)
 
-def load_cfg(path: Path = Path(__file__).parent / "config.yaml") -> Config:
+def load_cfg(path: Path | None = None) -> Config:
     """Load config from .yaml file and CLI args, and set up logging directory."""
     return prep_cfg(_load_cfg(path))
 
@@ -202,7 +214,14 @@ def prep_cfg(cfg: Config):
     top_log_dir = Path(cfg.log_dir).resolve()
     top_workspace_dir = Path(cfg.workspace_dir).resolve()
     # generate experiment name and prefix with consecutive index
-    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    campaign_stamp = os.environ.get("LIGHTNING_V511_RUN_STAMP", "").strip()
+    if campaign_stamp:
+        if not os.environ.get("LIGHTNING_V511_CAMPAIGN_ID"):
+            raise ValueError("fixed v5.1.1 run stamp requires a campaign ID")
+        if re.fullmatch(r"[0-9]{8}_[0-9]{6}", campaign_stamp) is None:
+            raise ValueError("invalid fixed v5.1.1 run stamp")
+        datetime.datetime.strptime(campaign_stamp, "%Y%m%d_%H%M%S")
+    timestamp = campaign_stamp or datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     cfg.exp_name = f"{timestamp}_{cfg.exp_name or coolname.generate_slug(3)}"
 
     # If log_dir and workspace_dir point to the same path, treat it as a unified

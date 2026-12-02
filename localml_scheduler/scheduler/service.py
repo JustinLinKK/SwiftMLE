@@ -8,9 +8,10 @@ trials, and dispatch so this file remains a readable map of the overall flow.
 from __future__ import annotations
 
 from pathlib import Path
-from threading import Event, Thread
+from threading import Condition, Event, Thread
 from typing import Any
 import json
+import math
 import os
 import time
 
@@ -21,13 +22,16 @@ from ..observability.events import EventLogger
 from ..observability.logging_utils import setup_scheduler_logger
 from ..observability.metrics import MetricsCollector
 from ..domain import JobStatus, PreloadSource, TrainingJob, parse_timestamp, utc_now
-from ..config import SchedulerSettings
+from ..config import SchedulerSettings, SCHEDULER_DECISION_MODE_V511
 from ..storage.log_store import SchedulerLogStore
 from ..storage.state_store import StateStore
 from .colocation_decisions import ColocationDecisionMixin
 from .colocation_evidence import ColocationEvidenceMixin
 from .colocation_trials import ColocationTrialMixin
+from .cold_start import ColdStartTrialMixin
 from .dispatching import DispatchMixin
+from .v511_production_bridge import V511ProductionBridge
+from .v511_production_dispatch import V511ProductionDispatchMixin
 from .placement_replay import PlacementReplayMixin
 from .placement_planner import PlacementPlanner
 from .policies import PriorityFifoPolicy, SchedulingPolicy
@@ -51,7 +55,9 @@ from .telemetry import (
 
 
 class SchedulerService(
+    ColdStartTrialMixin,
     RunTrackingMixin,
+    V511ProductionDispatchMixin,
     DispatchMixin,
     PlacementReplayMixin,
     ColocationEvidenceMixin,
@@ -102,6 +108,7 @@ class SchedulerService(
         )
         self.cache_server = CacheServer(settings, self.cache)
         self._stop_event = Event()
+        self._completion_condition = Condition()
         self._thread: Thread | None = None
         self._active_runs: dict[str, ActiveRun] = {}
         self._device_samples: list[GpuTelemetrySample] = []
@@ -118,6 +125,27 @@ class SchedulerService(
         self._colocation_stall: ColocationStallState | None = None
         self._placement_replay = PlacementReplayState()
         self._restore_scheduler_decision_state()
+        self._v511_bridge = None
+        self._v511_profiles = None
+        self._v511_blocked = False
+        self._v511_last_hold = None
+        if settings.gpu_scheduler.scheduler_decision_mode == SCHEDULER_DECISION_MODE_V511:
+            profile = self.store.hardware_profile()
+            if not profile.gpu_name or profile.total_vram_mb is None:
+                raise RuntimeError("v5.1.1 requires verified single-GPU hardware")
+            self._v511_bridge = V511ProductionBridge(
+                campaign_id=settings.gpu_scheduler.v511_campaign_id,
+                state_dir=settings.runtime_root / "v511_controller",
+                gpu_name=profile.gpu_name,
+            )
+            if os.environ.get("LIGHTNING_V511_PAIRED_TRAINING_EVIDENCE") == "1":
+                from .v511_production_profiles import V511ProductionProfiles
+
+                self._v511_profiles = V511ProductionProfiles(
+                    self.planner.estimator.ml_predictor, profile,
+                    project_root=Path(__file__).resolve().parents[2],
+                    backend=settings.gpu_scheduler.packing_backend,
+                )
 
     @property
     def _decision_state_path(self) -> Path:
@@ -132,11 +160,6 @@ class SchedulerService(
             "admission_below_resume_since": (
                 self._admission_gate.below_resume_since.isoformat()
                 if self._admission_gate.below_resume_since is not None
-                else None
-            ),
-            "admission_observation_started_at": (
-                self._admission_gate.observation_started_at.isoformat()
-                if self._admission_gate.observation_started_at is not None
                 else None
             ),
             "admission_samples": [
@@ -179,9 +202,6 @@ class SchedulerService(
             self._admission_gate.below_resume_since = parse_timestamp(
                 payload.get("admission_below_resume_since")
             )
-            self._admission_gate.observation_started_at = parse_timestamp(
-                payload.get("admission_observation_started_at")
-            )
             self._admission_gate.samples = [
                 GpuTelemetrySample(**sample)
                 for sample in payload.get("admission_samples", [])
@@ -201,6 +221,10 @@ class SchedulerService(
                 if isinstance(trial, dict)
                 else None
             )
+            if self._colocation_trial is not None and self._colocation_trial.cold_start:
+                self._finish_cold_start_trial(
+                    self._colocation_trial, "inconclusive", "controller restarted"
+                )
             stall = payload.get("colocation_stall")
             self._colocation_stall = (
                 ColocationStallState.from_dict(stall)
@@ -295,16 +319,38 @@ class SchedulerService(
     def stop(self) -> None:
         """Stop the loop, workers, cache server, and active log session."""
         self._stop_event.set()
+        if self._v511_profiles is not None and not self._v511_profiles.stop():
+            self.logger.error("v5.1.1 predictor preparation did not stop cleanly")
+        with self._completion_condition:
+            self._completion_condition.notify_all()
         if self._thread is not None:
             self._thread.join(timeout=3.0)
-        predictor = getattr(self.planner.estimator, "ml_predictor", None)
-        close = getattr(predictor, "close", None)
-        if callable(close):
-            close()
         self.supervisor.shutdown()
         self.cache_server.stop()
+        close_telemetry = getattr(self.telemetry_sampler, "close", None)
+        if callable(close_telemetry):
+            close_telemetry()
         self._write_service_heartbeat("stopped")
         self.log_store.finish_session(status="stopped", stopped_at=utc_now())
+
+    def wait_for_completion(self, job_id: str, *, timeout: float = 30.0) -> TrainingJob | None:
+        """Wait for a terminal job, including outcomes persisted before this call."""
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout must be finite and nonnegative")
+        deadline = time.monotonic() + timeout
+        with self._completion_condition:
+            while True:
+                job = self.store.get_job(job_id)
+                if job is None:
+                    raise KeyError(job_id)
+                if job.status.is_terminal:
+                    return job
+                if self._stop_event.is_set():
+                    raise RuntimeError("scheduler service stopped")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._completion_condition.wait(remaining)
 
     def run_forever(self) -> None:
         """Run scheduler ticks until stop is requested.
@@ -320,17 +366,23 @@ class SchedulerService(
             # close groups, and fresh epoch evidence can resolve a live trial.
             self._write_service_heartbeat("running")
             self._poll_active_workers()
+            self._release_deferred_resumes()
             self._evaluate_colocation_trial()
 
             # 2. Apply external intent and refresh cache/resource signals.
             self._process_commands()
-            self._warm_cache()
+            if self._v511_bridge is None:
+                self._warm_cache()
             self._poll_telemetry()
 
             # 3. Reconsider the active placement, then fill available slots.
             self._maybe_preempt()
             self._dispatch_pending_work()
-            self._stop_event.wait(self.settings.scheduler_poll_interval_seconds)
+            self._stop_event.wait(
+                min(0.05, self.settings.scheduler_poll_interval_seconds)
+                if self._colocation_trial is not None
+                else self.settings.scheduler_poll_interval_seconds
+            )
         self._write_service_heartbeat("stopped")
         self.logger.info("Scheduler service stopped")
 
@@ -382,6 +434,7 @@ class SchedulerService(
         job = self.store.get_job(job_id)
         if job is None or job.status.is_terminal:
             return
+        self.store.update_job(job_id, metadata_updates={"resume_after_worker_exit": False})
         if self.supervisor.request_pause(
             job_id, reason="manual pause requested", hold=True
         ):
@@ -407,15 +460,30 @@ class SchedulerService(
         if job is None or job.status.is_terminal:
             return
         if job.status in {
+            JobStatus.PAUSING,
             JobStatus.PAUSED,
             JobStatus.RECOVERABLE,
             JobStatus.PENDING,
             JobStatus.READY,
         }:
+            if self.supervisor.has_live_process(job_id):
+                # Child safe points persist PAUSED before the parent runner has
+                # consumed its exit. Keep that acknowledgement visible until
+                # the process exits; READY here would make a pause look failed.
+                self.store.update_job(job_id, metadata_updates={"resume_after_worker_exit": True})
+                self.event_logger.emit("job_resume_deferred", job_id=job_id,
+                                       payload={"reason": "waiting for previous worker exit"})
+                return
+            self.store.update_job(job_id, metadata_updates={"resume_after_worker_exit": False})
             self.store.set_job_status(
                 job_id, JobStatus.READY, reason="resume requested", hold=False
             )
             self.event_logger.emit("job_resume_requested", job_id=job_id, payload={})
+
+    def _release_deferred_resumes(self) -> None:
+        for job in self.store.list_jobs(statuses=[JobStatus.PAUSED, JobStatus.RECOVERABLE]):
+            if job.metadata.get("resume_after_worker_exit") and not self.supervisor.has_live_process(job.job_id):
+                self._handle_resume(job.job_id)
 
     def _handle_cancel(self, job_id: str | None) -> None:
         """Cancel queued or active work and persist the terminal state."""
@@ -424,6 +492,7 @@ class SchedulerService(
         job = self.store.get_job(job_id)
         if job is None or job.status.is_terminal:
             return
+        self.store.update_job(job_id, metadata_updates={"resume_after_worker_exit": False})
         if self.supervisor.request_cancel(job_id, reason="cancel requested"):
             self.store.update_job(job_id, reason="cancel requested", hold=True)
             self.event_logger.emit("cancel_requested", job_id=job_id, payload={})
@@ -432,6 +501,8 @@ class SchedulerService(
             job_id, JobStatus.CANCELLED, reason="cancelled while queued", hold=True
         )
         self.event_logger.emit("job_cancelled", job_id=job_id, payload={"queued": True})
+        with self._completion_condition:
+            self._completion_condition.notify_all()
 
     def _handle_preload(self, payload: dict[str, Any]) -> None:
         """Load the baseline model requested by a preload command."""
@@ -472,15 +543,7 @@ class SchedulerService(
 
     def _warm_cache(self) -> None:
         """Preload likely baseline models while respecting cache capacity."""
-        jobs = [
-            job
-            for job in self._runnable_jobs()
-            if not (
-                job.preload_source is None
-                and job.config.runner_target
-                == "localml_scheduler.adapters.mlevolve_runner:run_mlevolve_script_job"
-            )
-        ]
+        jobs = self._runnable_jobs()
         cache_stats = self.cache.stats()
         cached_model_ids = {
             entry["model_id"] for entry in self.cache.snapshot_entries()
@@ -556,11 +619,6 @@ class SchedulerService(
         else:
             for run in self._active_runs.values():
                 run.overlapped = True
-                # The sample is device-wide rather than per-process, so each
-                # active run must retain it.  Admission reads ActiveRun.samples;
-                # persisting it only to the log store leaves that path on a
-                # stale pre-overlap value and can admit an unsafe extra job.
-                run.samples.append(sample)
                 self.log_store.record_gpu_metric_sample(
                     group_id=run.group_id,
                     created_at=sample.captured_at,

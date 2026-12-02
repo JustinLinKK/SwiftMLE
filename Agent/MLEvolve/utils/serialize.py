@@ -69,6 +69,8 @@ def loads_json(s: str, cls: Type[G]) -> G:
         for child_id, parent_id in obj_dict["node2parent"].items():
             id2nodes[child_id].parent = id2nodes[parent_id]
             id2nodes[child_id].__post_init__()
+        for node_id, local_best_id in obj_dict.get("node2best_local_node", {}).items():
+            id2nodes[node_id].local_best_node = id2nodes[local_best_id]
     return obj
 
 

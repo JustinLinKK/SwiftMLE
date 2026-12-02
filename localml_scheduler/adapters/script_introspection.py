@@ -27,6 +27,7 @@ BATCH_PARAM_NAMES = (
 
 EPOCH_PARAM_NAMES = (
     "EPOCHS",
+    "N_EPOCHS",
     "NUM_EPOCHS",
     "TOTAL_EPOCHS",
     "MAX_EPOCHS",
@@ -180,7 +181,7 @@ _BATCH_PARAM_PATTERN = re.compile(
 )
 _EPOCH_PARAM_PATTERN = re.compile(
     rf"\b(?:{'|'.join(re.escape(name) for name in EPOCH_PARAM_NAMES)})\b"
-    r"(?:\s*:\s*[^=\n]+)?\s*=\s*(\d+)"
+    r"(?:\s*:\s*[^=,\n]+)?\s*=\s*(\d+)"
 )
 _EPOCH_DICT_LITERAL_PATTERN = re.compile(
     rf"['\"](?:{'|'.join(re.escape(name) for name in EPOCH_PARAM_NAMES)})['\"]\s*:\s*(\d+)"
@@ -376,6 +377,14 @@ def _collect_static_assignments(module: ast.Module) -> dict[str, ast.expr]:
             continue
         targets = list(node.targets) if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
         for target in targets:
+            if (
+                isinstance(target, (ast.Tuple, ast.List))
+                and isinstance(value, (ast.Tuple, ast.List))
+                and len(target.elts) == len(value.elts)
+            ):
+                for item, item_value in zip(target.elts, value.elts, strict=True):
+                    if isinstance(item, ast.Name):
+                        assignments.setdefault(item.id, item_value)
             key = _assignment_target_key(target)
             if key:
                 assignments.setdefault(key, value)
@@ -393,6 +402,27 @@ def _collect_static_assignments(module: ast.Module) -> dict[str, ast.expr]:
                         if keyword.arg:
                             assignments[f"{target.id}.{keyword.arg}"] = keyword.value
     return assignments
+
+
+def _detect_tuple_bound_int(code: str, names: tuple[str, ...]) -> int | None:
+    """Resolve literal tuple settings without treating a neighbor's value as this name's."""
+    try:
+        module = ast.parse(code or "")
+    except SyntaxError:
+        return None
+    assignments = _collect_static_assignments(module)
+    for node in ast.walk(module):
+        if not isinstance(node, ast.Assign) or not isinstance(node.value, (ast.Tuple, ast.List)):
+            continue
+        for target in node.targets:
+            if not isinstance(target, (ast.Tuple, ast.List)) or len(target.elts) != len(node.value.elts):
+                continue
+            for item in target.elts:
+                if isinstance(item, ast.Name) and item.id in names:
+                    value = _resolve_static_int(assignments.get(item.id), assignments)
+                    if value is not None:
+                        return value
+    return None
 
 
 def _resolve_static_int(expr: ast.expr | None, assignments: dict[str, ast.expr], seen: set[str] | None = None) -> int | None:
@@ -786,11 +816,17 @@ def detect_initial_batch_size(code: str) -> int | None:
     contract = analyze_training_batch_contract(code)
     if contract.initial_batch_size is not None:
         return contract.initial_batch_size
+    tuple_value = _detect_tuple_bound_int(code, BATCH_PARAM_NAMES)
+    if tuple_value is not None:
+        return tuple_value
     match = _BATCH_PARAM_PATTERN.search(code or "")
     return _safe_int(match.group(1)) if match else None
 
 
 def detect_epoch_count(code: str) -> int | None:
+    tuple_value = _detect_tuple_bound_int(code, EPOCH_PARAM_NAMES)
+    if tuple_value is not None:
+        return tuple_value
     match = _EPOCH_PARAM_PATTERN.search(code or "")
     if match:
         return _safe_int(match.group(1))
@@ -880,9 +916,151 @@ def detect_input_resolution(code: str) -> int | str | None:
 
 def detect_fold_count(code: str) -> int | None:
     match = _FOLD_PARAM_PATTERN.search(code or "")
-    if not match:
+    if match:
+        return _safe_int(match.group(1))
+    try:
+        tree = ast.parse(code or "")
+    except SyntaxError:
         return None
-    return _safe_int(match.group(1))
+    constants = {
+        target.id: node.value.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Constant)
+        and type(node.value.value) is int
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        constructor = node.func.id if isinstance(node.func, ast.Name) else (
+            node.func.attr if isinstance(node.func, ast.Attribute) else ""
+        )
+        if constructor not in {"KFold", "StratifiedKFold"}:
+            continue
+        split_arg = next((kw.value for kw in node.keywords if kw.arg == "n_splits"), None)
+        if isinstance(split_arg, ast.Constant) and type(split_arg.value) is int:
+            count = split_arg.value
+        elif isinstance(split_arg, ast.Name):
+            count = constants.get(split_arg.id)
+        else:
+            count = None
+        if count is not None and count > 1:
+            return count
+    return None
+
+
+def detect_training_repeat_count(code: str) -> int | None:
+    """Count static top-level calls to training functions across literal loops.
+
+    This excludes fold loops because ``detect_fold_count`` accounts for them
+    separately. The result is a planned upper bound, not a runtime guarantee:
+    generated scripts may break early or skip failed models.
+    """
+    try:
+        tree = ast.parse(code or "")
+    except SyntaxError:
+        return None
+
+    def is_backward(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "backward"
+        )
+
+    # A shared epoch function may train or evaluate depending on a literal
+    # boolean argument. Only exclude calls known to take the evaluation path.
+    training_functions: dict[str, tuple[str, int] | None] = {}
+    for statement in tree.body:
+        if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        backward_calls = {id(node) for node in ast.walk(statement) if is_backward(node)}
+        if not backward_calls:
+            continue
+        parameters = statement.args.posonlyargs + statement.args.args
+        guarded_parameter = None
+        for index, parameter in enumerate(parameters):
+            guarded_calls = {
+                id(node)
+                for branch in ast.walk(statement)
+                if isinstance(branch, ast.If)
+                and isinstance(branch.test, ast.Name)
+                and branch.test.id == parameter.arg
+                for child in branch.body
+                for node in ast.walk(child)
+                if is_backward(node)
+            }
+            if backward_calls <= guarded_calls:
+                guarded_parameter = (parameter.arg, index)
+                break
+        training_functions[statement.name] = guarded_parameter
+    if not training_functions:
+        return None
+
+    def is_training_call(node: ast.AST) -> bool:
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            return False
+        if node.func.id not in training_functions:
+            return False
+        guard = training_functions[node.func.id]
+        if guard is None:
+            return True
+        name, index = guard
+        argument = next((keyword.value for keyword in node.keywords if keyword.arg == name), None)
+        if argument is None and index < len(node.args):
+            argument = node.args[index]
+        return not (
+            isinstance(argument, ast.Constant)
+            and argument.value is False
+        )
+
+    literal_lengths: dict[str, int] = {}
+    for statement in tree.body:
+        if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+            continue
+        value = statement.value
+        if not isinstance(value, (ast.List, ast.Tuple)):
+            continue
+        try:
+            ast.literal_eval(value)
+        except (ValueError, TypeError, SyntaxError, MemoryError):
+            continue
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        for target in targets:
+            if isinstance(target, ast.Name):
+                literal_lengths[target.id] = len(value.elts)
+
+    def iterations(loop: ast.For) -> int | None:
+        if any("fold" in node.id.lower() for node in ast.walk(loop.target) if isinstance(node, ast.Name)):
+            return 1
+        source = loop.iter
+        if isinstance(source, ast.Call) and isinstance(source.func, ast.Name) and source.func.id == "enumerate" and source.args:
+            source = source.args[0]
+        if isinstance(source, ast.Name):
+            return literal_lengths.get(source.id)
+        if isinstance(source, (ast.List, ast.Tuple)):
+            return len(source.elts)
+        return None
+
+    def count_statements(statements: list[ast.stmt]) -> int:
+        count = 0
+        for statement in statements:
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(statement, (ast.For, ast.AsyncFor)):
+                nested = count_statements(statement.body)
+                if isinstance(statement, ast.For) and nested:
+                    count += nested * (iterations(statement) or 1)
+                continue
+            if isinstance(statement, (ast.If, ast.Try, ast.While, ast.With)):
+                count += count_statements(statement.body)
+                continue
+            count += sum(is_training_call(node) for node in ast.walk(statement))
+        return count
+
+    return count_statements(tree.body) or None
 
 
 def detect_ensemble_count(code: str) -> int | None:

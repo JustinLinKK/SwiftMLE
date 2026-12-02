@@ -1,0 +1,93 @@
+data_dir: /work/datasets/petfinder-pawpularity-score/prepared/public
+dataset_dir: /work/datasets
+desc_file: /work/datasets/petfinder-pawpularity-score/prepared/public/description.md
+goal: null
+eval: null
+log_dir: /work/study/logs/petfinder-pawpularity-score_mlevolve_50nodes
+log_level: INFO
+workspace_dir: /work/study/workspaces/20261015_093637_petfinder-pawpularity-score_mlevolve_50nodes
+preprocess_data: true
+copy_data: false
+exp_name: petfinder-pawpularity-score_mlevolve_50nodes
+exp_id: petfinder-pawpularity-score
+torch_hub_dir: /work/cache/torch/hub
+pretrain_model_dir: ''
+exec:
+  timeout: 600
+  # Shared baseline/treatment slot ceiling; v5.1.1 chooses N in [1, 6].
+  max_parallel_run: 3 # For A10
+  # max_parallel_run: 5 # For A100
+agent:
+  steps: 50
+  time_limit: 43200
+  initial_drafts: 5
+  seed: 2026
+  data_preview: true
+  code:
+    model: deepseek-flash
+    temp: 1.0
+    base_url: http://127.0.0.1:8001/v1
+    api_key: ${oc.env:DEEPSEEK_API_KEY}
+  feedback:
+    model: deepseek-flash
+    temp: 1.0
+    base_url: http://127.0.0.1:8001/v1
+    api_key: ${oc.env:DEEPSEEK_API_KEY}
+  check_data_leakage: true
+  fusion_vs_evolution_prob: 0.3
+  branch_fusion_trigger_prob: 1.0
+  max_fusion_drafts: 2
+  use_global_memory: true
+  memory_embedding_device: cuda
+  memory_embedding_model_path: /work/models/bge-base-en-v1.5
+  search:
+    max_debug_depth: 20
+    num_drafts: 5
+    metric_improvement_threshold: 0.0001
+    back_debug_depth: 3
+    num_bugs: 1
+    num_improves: 3
+    topk_max_improves: 10
+    max_improve_failure: 3
+    parallel_search_num: 3
+    branch_stagnation_threshold: 3
+    topk_stagnation_threshold: 6
+    top_candidates_size: 20
+    stagnation_window: 4
+    explore_switch_start: 0.5
+    explore_switch_end: 0.7
+    min_exploration_weight: 0.2
+    topk_early_k: 5
+    topk_early_max_per_branch: 3
+    topk_late_k: 3
+    topk_late_max_per_branch: 2
+    force_backprop_late_threshold: 0.8
+    force_backprop_late_prob: 0.5
+    force_backprop_mid_threshold: 0.4
+    force_backprop_mid_modulo: 3
+    recent_best_window: 4
+    fusion_min_time_hours: 6.0
+    fusion_max_time_hours: 10.0
+    fusion_min_successful_nodes: 2
+    fusion_min_branches: 2
+    use_stagnation_detection: true
+  decay:
+    exploration_constant: 1.414
+    lower_bound: 0.5
+    alpha: 0.01
+    phase_ratios: [0.3, 0.7]
+  use_diff_mode: true
+  use_stepwise_generation: true
+  use_evolution: true
+  use_fusion: true
+  use_aggregation: true
+  leakage_max_threshold: 0.999
+  leakage_min_threshold: 1.0e-06
+start_cpu_id: '52'
+cpu_number: '4' # Should be more for A100
+coldstart:
+  use_coldstart: false
+  task_json_path: engine/coldstart/competition_tag_classified.json
+  model_json_path: engine/coldstart/models_guidance_classified.json
+  description: None model
+use_grading_server: true

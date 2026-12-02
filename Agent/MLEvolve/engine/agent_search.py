@@ -1,6 +1,7 @@
 """AgentSearch: tree search coordinator; delegates to node_selection, evaluation, execution, solution_manager."""
 
 import logging
+import os
 import random
 import time
 from typing import Callable, List, Dict, Optional
@@ -53,6 +54,10 @@ class AgentSearch:
         self.search_start_time = None
         self.journal_lock = threading.Lock()
         self.save_node_lock = threading.Lock()
+        self.branch_registration_lock = threading.Lock()
+        self.data_preview_lock = threading.Lock()
+        self._preflight_attempts = {}
+        self._preflight_attempts_lock = threading.Lock()
         self.start_time = time.time()
         self.use_stepwise_generation = getattr(self.acfg, "use_stepwise_generation", True)
 
@@ -93,7 +98,6 @@ class AgentSearch:
                     memory_dir=memory_dir,
                     embedding_model_path=self.acfg.memory_embedding_model_path,
                     embedding_device=self.acfg.memory_embedding_device,
-                    similarity_threshold=self.acfg.memory_similarity_threshold,
                 )
                 logger.info(f"[AgentSearch] Global memory enabled and initialized at {memory_dir}")
             except Exception as e:
@@ -139,6 +143,7 @@ class AgentSearch:
         """Run one search step: select action (draft/debug/improve), execute, parse, validate."""
         result_node = None
         _root = False
+        attempt = None
 
         if not parent_node.is_terminal:
             try:
@@ -197,21 +202,49 @@ class AgentSearch:
                     logger.warning(f"[_run_single_step] node {parent_node.id} is_buggy is None.")
 
                 if result_node:
-                    if init_solution_path:
+                    attempt = None
+                    static_rejected = False
+                    begin_speculation = getattr(exec_callback, "begin_speculation", None)
+                    if callable(begin_speculation):
+                        attempt = begin_speculation(result_node.code, result_node.id)
+                        static_rejected = attempt is False
+                        if static_rejected:
+                            attempt = None
+                    if static_rejected and os.environ.get("LIGHTNING_V511_PAIRED_TRAINING_EVIDENCE") != "1":
+                        logger.info("Node %s failed source checks before code review", result_node.id)
+                    elif init_solution_path:
                         logger.info(f"Node {result_node.id} from init_solution, skipping code review")
                     else:
-                        reviewed_code = code_review_agent.run(self, result_node)
+                        try:
+                            static_report = getattr(attempt, "static_report", None)
+                            reviewed_code = code_review_agent.run(
+                                self, result_node,
+                                **({"static_report": static_report} if static_report else {}),
+                            )
+                        except BaseException:
+                            if attempt is not None:
+                                attempt.discard()
+                            raise
                         if reviewed_code.strip() != result_node.code.strip():
                             logger.info(f"Node {result_node.id} code has been reviewed and modified")
+                            if attempt is not None:
+                                attempt.discard()
+                                attempt = None
                             result_node.code = reviewed_code
                         else:
                             logger.info(f"Node {result_node.id} passed code review without changes")
 
                     if not execute_immediately:
                         logger.info(f"Node {result_node.id} code generated and reviewed, execution deferred")
+                        if attempt is not None:
+                            with self._preflight_attempts_lock:
+                                self._preflight_attempts[result_node.id] = attempt
                         result_node.pending_execution = True
                         return _root, result_node
-                    exe_res = exec_callback(result_node.code, result_node.id, True)
+                    exe_res = exec_callback(
+                        result_node.code, result_node.id, True,
+                        **({"preflight_attempt": attempt} if attempt is not None else {}),
+                    )
                     result_node = result_parse_agent.run(self,
                         node=result_node,
                         exec_result=exe_res
@@ -234,6 +267,8 @@ class AgentSearch:
                             self.journal.append(result_node)
 
             except Exception as e:
+                if attempt is not None:
+                    attempt.discard_if_pending()
                 logger.warning(f"Step failed for parent {parent_node.id}, rolling back expected child count and propagating zero reward.")
                 evaluation.backpropagate(node=parent_node, value=0, add_to_tree=False)
                 parent_node.sub_expected_child_count()
@@ -250,12 +285,17 @@ class AgentSearch:
         exec_callback: ExecCallbackType,
         execute_immediately: bool = True,
         init_solution_path: Optional[str] = None,
+        force_root: bool = False,
     ) -> SearchNode:
-        if not self.journal.nodes or self.data_preview is None:
-            self.update_data_preview()
-            self.search_start_time = time.time()
+        if self.data_preview is None:
+            with self.data_preview_lock:
+                if self.data_preview is None:
+                    self.update_data_preview()
+                    self.search_start_time = time.time()
 
-        if not node or node.stage == "root":
+        if force_root:
+            node = self.virtual_root
+        elif not node or node.stage == "root":
             node = node_selection.select_with_soft_switch(self)
 
         _root, result_node = self._run_single_step(
@@ -286,6 +326,26 @@ class AgentSearch:
         else:
             return result_node
 
+    def execute_deferred_candidate(self, node: SearchNode, exec_callback: ExecCallbackType) -> ExecutionResult:
+        """Run only the candidate; leave outcome review to an independent worker."""
+        if not getattr(node, "pending_execution", False):
+            raise ValueError(f"Node {node.id} is not pending execution")
+        with self._preflight_attempts_lock:
+            attempt = self._preflight_attempts.get(node.id)
+        try:
+            return exec_callback(
+                node.code, node.id, True,
+                **({"preflight_attempt": attempt} if attempt is not None else {}),
+            )
+        except BaseException:
+            with self._preflight_attempts_lock:
+                self._preflight_attempts.pop(node.id, None)
+            if attempt is not None:
+                attempt.discard_if_pending()
+            evaluation.backpropagate(node=node.parent, value=0, add_to_tree=False)
+            node.parent.sub_expected_child_count()
+            raise
+
     def execute_deferred_node(self, node: SearchNode, exec_callback: ExecCallbackType) -> SearchNode:
         """Execute a node that was generated and reviewed but not yet run (pending_execution=True)."""
         if not hasattr(node, 'pending_execution') or not node.pending_execution:
@@ -293,10 +353,39 @@ class AgentSearch:
             return node
 
         logger.info(f"Executing deferred node {node.id}")
+        result = self.execute_deferred_candidate(node, exec_callback)
+        return self.finalize_deferred_node(node, result)
+
+    def discard_deferred_candidate(self, node: SearchNode, exe_res: ExecutionResult) -> None:
+        """Rollback an unstarted candidate; it has no evaluated search outcome."""
+        if not getattr(node, "pending_execution", False):
+            raise ValueError(f"Node {node.id} is not pending execution")
+        if exe_res.exc_type != "PreflightRejected" and not (
+            isinstance(exe_res.exc_info, dict)
+            and exe_res.exc_info.get("scheduler_started") is False
+        ):
+            raise ValueError(f"Cannot discard a candidate that may have executed: {node.id}")
+        with self._preflight_attempts_lock:
+            attempt = self._preflight_attempts.pop(node.id, None)
+        if attempt is not None:
+            attempt.discard_if_pending()
+        parent = node.parent
+        if parent is not None:
+            with parent.child_count_lock:
+                parent.children.discard(node)
+            evaluation.backpropagate(node=parent, value=0, add_to_tree=False)
+            parent.sub_expected_child_count()
+        node.pending_execution = False
+        node.lock = False
+        logger.info("Discarded unexecuted preflight node %s without journal entry", node.id)
+
+    def finalize_deferred_node(self, node: SearchNode, exe_res: ExecutionResult) -> SearchNode:
+        """Review a terminal candidate and publish its evaluated search node."""
         parent_node = node.parent
+        with self._preflight_attempts_lock:
+            attempt = self._preflight_attempts.pop(node.id, None)
 
         try:
-            exe_res = exec_callback(node.code, node.id, True)
             node = result_parse_agent.run(self,
                 node=node,
                 exec_result=exe_res
@@ -320,13 +409,20 @@ class AgentSearch:
                 else:
                     self.journal.append(node)
                     logger.info(f"Node {node.id} added to journal")
+                    node.pending_execution = False
+                    # A draft is locked while pending. Some evaluated outcomes
+                    # continue improvement without backpropagation, so release
+                    # it only after publication makes it a selectable parent.
+                    if node.stage in ("draft", "fusion_draft"):
+                        node.lock = False
 
-            node.pending_execution = False
             solution_manager.update_best_solution(self, node)
 
             return node
 
         except Exception as e:
+            if attempt is not None:
+                attempt.discard_if_pending()
             logger.exception(f"Exception during deferred node execution: {e}")
             evaluation.backpropagate(node=parent_node, value=0, add_to_tree=False)
             parent_node.sub_expected_child_count()

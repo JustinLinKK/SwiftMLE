@@ -1,5 +1,6 @@
 import copy
 import json
+import threading
 from pathlib import Path
 from typing import Type, TypeVar
 
@@ -29,8 +30,13 @@ def dumps_json(obj: dataclasses_json.DataClassJsonMixin):
 
 
 def dump_json(obj: dataclasses_json.DataClassJsonMixin, path: Path):
-    with open(path, "w") as f:
-        f.write(dumps_json(obj))
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    try:
+        with open(tmp_path, "w") as f:
+            f.write(dumps_json(obj))
+        tmp_path.replace(path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 G = TypeVar("G", bound=dataclasses_json.DataClassJsonMixin)
@@ -39,13 +45,23 @@ G = TypeVar("G", bound=dataclasses_json.DataClassJsonMixin)
 def loads_json(s: str, cls: Type[G]) -> G:
     """Deserialize JSON to AIDE dataclasses."""
     obj_dict = json.loads(s)
-    obj = cls.from_dict(obj_dict)
+    if issubclass(cls, Journal):
+        from search.mcts_node import MCTSNode
+
+        obj = cls.from_dict({**obj_dict, "nodes": []})
+        obj.nodes = [MCTSNode.from_dict(node) for node in obj_dict["nodes"]]
+    else:
+        obj = cls.from_dict(obj_dict)
 
     if isinstance(obj, Journal):
         id2nodes = {n.id: n for n in obj.nodes}
+        for node in obj.nodes:
+            node.child_count_lock = threading.Lock()
         for child_id, parent_id in obj_dict["node2parent"].items():
             id2nodes[child_id].parent = id2nodes[parent_id]
             id2nodes[child_id].__post_init__()
+        for node_id, best_id in obj_dict.get("node2best_local_node", {}).items():
+            id2nodes[node_id].local_best_node = id2nodes[best_id]
     return obj
 
 

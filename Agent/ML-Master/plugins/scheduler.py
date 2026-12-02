@@ -3,13 +3,88 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
+import sys
+import tempfile
+import threading
 import time
 from typing import Any
 
 from .paths import MLEVOLVE_ROOT, MLMASTER_ROOT, expose_components
+
+
+def _task_key_from_data_dir(data_dir: str | Path) -> str:
+    path = Path(str(data_dir))
+    if path.name == "public" and path.parent.name == "prepared":
+        return path.parent.parent.name
+    if path.name == "public":
+        return path.parent.name
+    return path.name
+
+
+def _link_candidate_input(source_dir: Path, workspace: Path) -> None:
+    """Give an isolated candidate the normal workspace input view."""
+    dataset_view = workspace / "input"
+    if dataset_view.is_symlink() or not dataset_view.is_dir():
+        raise RuntimeError("candidate workspace input is missing or unsafe")
+    link = source_dir / "input"
+    if link.is_symlink():
+        if link.resolve(strict=True) != dataset_view.resolve(strict=True):
+            raise RuntimeError("candidate input link points outside the workspace input")
+    elif link.exists():
+        raise RuntimeError("candidate input path is not the trusted workspace link")
+    else:
+        link.symlink_to(dataset_view, target_is_directory=True)
+
+
+def _publish_candidate_submission(source_dir: Path, workspace: Path, node_id: str) -> bool:
+    """Copy an isolated candidate's completed submission to ML-Master's review path."""
+    if re.fullmatch(r"[A-Za-z0-9_-]+", node_id) is None:
+        raise ValueError("unsafe candidate ID")
+    candidate_submission_dir = source_dir / "submission"
+    try:
+        candidate_dir_stat = candidate_submission_dir.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(candidate_dir_stat.st_mode):
+        raise RuntimeError("candidate submission directory is not a real directory")
+    candidate_submission = candidate_submission_dir / f"submission_{node_id}.csv"
+    try:
+        candidate_stat = candidate_submission.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(candidate_stat.st_mode):
+        raise RuntimeError("candidate submission is not a regular file")
+    shared_dir = workspace / "submission"
+    shared_dir.mkdir(mode=0o700, exist_ok=True)
+    if not stat.S_ISDIR(shared_dir.lstat().st_mode):
+        raise RuntimeError("shared submission path is not a real directory")
+    destination = shared_dir / candidate_submission.name
+    if destination.exists() or destination.is_symlink():
+        raise RuntimeError("candidate submission already exists in shared workspace")
+    temp_name = None
+    fd = os.open(candidate_submission, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RuntimeError("candidate submission changed during publication")
+        temp_fd, temp_name = tempfile.mkstemp(prefix=f".submission_{node_id}.", dir=shared_dir)
+        with os.fdopen(fd, "rb") as source_file, os.fdopen(temp_fd, "wb") as target_file:
+            fd = -1
+            shutil.copyfileobj(source_file, target_file)
+            target_file.flush()
+            os.fsync(target_file.fileno())
+        os.link(temp_name, destination)
+        return True
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if temp_name is not None:
+            os.unlink(temp_name)
 
 
 class SchedulerPlugin:
@@ -18,10 +93,15 @@ class SchedulerPlugin:
         self.workspace = Path(cfg.workspace_dir).resolve()
         self.client: Any = None
         self.service: Any = None
+        self._client_init_lock = threading.Lock()
 
     def _ensure_client(self) -> Any:
-        if self.client is not None:
+        with self._client_init_lock:
+            if self.client is None:
+                self.client = self._start_client()
             return self.client
+
+    def _start_client(self) -> Any:
         root = expose_components()
         # The scheduler launches workers in new processes. Preserve access to
         # its package after the ML-Master entry process leaves this scope.
@@ -31,7 +111,7 @@ class SchedulerPlugin:
             [*parts, *[part for part in inherited.split(os.pathsep) if part and part not in parts]]
         )
         from localml_scheduler.client import SchedulerClient
-        from localml_scheduler.config import SchedulerConfig
+        from localml_scheduler.config import SchedulerConfig, normalize_scheduler_decision_mode
 
         settings = SchedulerConfig(
             runtime_root=self.workspace / "working" / "scheduler_runtime"
@@ -39,19 +119,55 @@ class SchedulerPlugin:
         settings.gpu_scheduler.device_index = int(
             os.environ.get("LIGHTNING_SCHEDULER_GPU", "0")
         )
-        # Incremental admission determines concurrency; no job-count cap.
+        decision_mode = os.environ.get("LIGHTNING_SCHEDULER_DECISION_MODE", "").strip()
+        if decision_mode:
+            settings.gpu_scheduler.scheduler_decision_mode = normalize_scheduler_decision_mode(
+                decision_mode
+            )
+        budget_fraction = os.environ.get(
+            "LIGHTNING_SCHEDULER_PREDICTED_BUDGET_FRACTION", ""
+        ).strip()
+        if budget_fraction:
+            fraction = float(budget_fraction)
+            stop_fraction = settings.gpu_scheduler.memory.live_admission_stop_fraction
+            if not math.isfinite(fraction) or not 0 < fraction <= stop_fraction:
+                raise ValueError(
+                    "predicted budget fraction must be positive and at most "
+                    "the live admission stop fraction"
+                )
+            settings.gpu_scheduler.memory.predicted_budget_fraction = fraction
+        packing_backend = os.environ.get("LIGHTNING_SCHEDULER_PACKING_BACKEND", "").strip()
+        if packing_backend:
+            if packing_backend not in {"cuda_process", "mps_process"}:
+                raise ValueError("unsupported scheduler packing backend")
+            settings.gpu_scheduler.packing_backend = packing_backend
+        if os.environ.get("LIGHTNING_CANDIDATE_RUNNER_SOCKET", "").strip():
+            # The private Docker runner does not forward the MPS daemon pipe.
+            if packing_backend and packing_backend != "cuda_process":
+                raise ValueError("isolated candidate runner requires cuda_process backend")
+            settings.gpu_scheduler.packing_backend = "cuda_process"
+        # The legacy path has no fixed cap; v5.1.1 requires an explicit cap.
         settings.gpu_scheduler.parallel_job_cap = None
-        self.client = SchedulerClient(settings)
-        if not self.client.scheduler_service_active():
-            self.service = self.client.create_service().start(background=True)
+        campaign_id = os.environ.get("LIGHTNING_V511_CAMPAIGN_ID", "").strip()
+        if settings.gpu_scheduler.scheduler_decision_mode == "adaptive_fifo_v511":
+            settings.gpu_scheduler.v511_campaign_id = campaign_id
+            settings.gpu_scheduler.parallel_job_cap = int(
+                os.environ.get("LIGHTNING_V511_PARALLEL_CAP", "3")
+            )
+            settings.gpu_scheduler.__post_init__()
+        elif campaign_id:
+            raise ValueError("v5.1.1 campaign ID requires adaptive_fifo_v511 decision mode")
+        client = SchedulerClient(settings)
+        if not client.scheduler_service_active():
+            self.service = client.create_service().start(background=True)
             deadline = time.monotonic() + 10.0
-            while not self.client.scheduler_service_active():
+            while not client.scheduler_service_active():
                 if time.monotonic() >= deadline:
                     self.service.stop()
                     self.service = None
                     raise RuntimeError("Scheduler service did not become ready")
                 time.sleep(0.1)
-        return self.client
+        return client
 
     def execute(
         self,
@@ -59,22 +175,117 @@ class SchedulerPlugin:
         node_id: str,
         *,
         prediction: dict[str, float] | None = None,
+        prediction_error: str | None = None,
+        static_report: dict[str, Any] | None = None,
+        a10g_advisory: dict[str, float | str] | None = None,
+        a10g_prediction_error: str | None = None,
     ):
         from interpreter.interpreter_parallel import ExecutionResult, Interpreter
 
-        client = self._ensure_client()
-        from localml_scheduler.adapters.mlevolve import build_mlevolve_job
+        from localml_scheduler.adapters.mlevolve import (
+            build_mlevolve_job,
+            uw_opaque_risk_reservation_metadata,
+        )
+        from localml_scheduler.adapters.perfseer_candidate import (
+            CandidatePredictor, extract_timm_backbones, prediction_resource_requirements,
+        )
+        from localml_scheduler.adapters.candidate_runtime_calibration import CandidateRuntimeCalibrator
+        from localml_scheduler.adapters.candidate_peak_calibration import CandidatePeakCalibrator
+
+        runtime_estimate = None
+        calibration_path = os.environ.get("LIGHTNING_PERFSEER_CALIBRATION_PATH")
+        if prediction is not None and calibration_path:
+            calibrator = CandidateRuntimeCalibrator(
+                Path(calibration_path),
+                task_key=_task_key_from_data_dir(self.cfg.data_dir),
+                hardware_key=os.environ.get("MLEVOLVE_HWKG_HARDWARE_ID", ""),
+                pretrained_artifact=CandidatePredictor(self.workspace).artifact,
+                agent_key="mlmaster",
+            )
+            runtime_estimate = calibrator.estimate(code, prediction)
+
+        predicted_resources = prediction_resource_requirements(prediction) if prediction else None
+        peak_transfer_scope = None
+        peak_path = os.environ.get("LIGHTNING_PERFSEER_PEAK_CALIBRATION_PATH")
+        if prediction is not None and peak_path:
+            peak_calibrator = CandidatePeakCalibrator(
+                Path(peak_path),
+                task_key=_task_key_from_data_dir(self.cfg.data_dir),
+                hardware_key=os.environ.get("MLEVOLVE_HWKG_HARDWARE_ID", ""),
+                pretrained_artifact=CandidatePredictor(self.workspace).artifact,
+                agent_key="mlmaster",
+            )
+            predicted_resources = peak_calibrator.estimate(
+                prediction, extract_timm_backbones(code),
+            )
+            peak_transfer_scope = peak_calibrator.transfer_scope
 
         safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(node_id))
         source_dir = self.workspace / "working" / "scheduler_sources"
         result_dir = self.workspace / "working" / "scheduler_results"
         source_dir.mkdir(parents=True, exist_ok=True)
         result_dir.mkdir(parents=True, exist_ok=True)
-        source = source_dir / f"runfile_{safe_id}.py"
+        staged_enabled = bool(os.environ.get("LIGHTNING_PREFLIGHT_STAGED_IMAGE", "").strip())
+        if staged_enabled:
+            source_dir = source_dir / safe_id
+            source_dir.mkdir(parents=True, exist_ok=True)
+        source = source_dir / "runfile.py" if staged_enabled else source_dir / f"runfile_{safe_id}.py"
         result_path = result_dir / f"result_{safe_id}.json"
-        source.write_text(
-            Interpreter.replace_submission_name(code, node_id), encoding="utf-8"
-        )
+        submitted_source = Interpreter.replace_submission_name(code, node_id)
+        source.write_text(submitted_source, encoding="utf-8")
+        staged_manifest = None
+        if staged_enabled:
+            task_key = _task_key_from_data_dir(self.cfg.data_dir)
+            if task_key == "petfinder-pawpularity-score":
+                from .preflight import prepare_petfinder_staged_manifest
+
+                staged_manifest = prepare_petfinder_staged_manifest(
+                    source, safe_id, Path(self.cfg.data_dir), self.workspace,
+                )
+            elif task_key == "seti-breakthrough-listen":
+                from .preflight import prepare_seti_staged_manifest
+
+                staged_manifest = prepare_seti_staged_manifest(
+                    source, safe_id, Path(self.cfg.data_dir), self.workspace,
+                )
+            elif task_key == "cassava-leaf-disease-classification":
+                from .preflight import prepare_cassava_staged_manifest
+
+                staged_manifest = prepare_cassava_staged_manifest(
+                    source, safe_id, Path(self.cfg.data_dir), self.workspace,
+                )
+            elif task_key == "uw-madison-gi-tract-image-segmentation":
+                from .preflight import prepare_uw_madison_staged_manifest
+
+                staged_manifest = prepare_uw_madison_staged_manifest(
+                    source, safe_id, Path(self.cfg.data_dir), self.workspace,
+                )
+        candidate_socket = os.environ.get("LIGHTNING_CANDIDATE_RUNNER_SOCKET", "").strip()
+        candidate_run_root = os.environ.get("LIGHTNING_CANDIDATE_RUN_ROOT", "").strip()
+        if bool(candidate_socket) != bool(candidate_run_root):
+            raise ValueError("candidate socket route requires both socket and run root")
+        if candidate_socket:
+            source_stat = source_dir.lstat()
+            if (not stat.S_ISDIR(source_stat.st_mode)
+                    or source_stat.st_uid != os.geteuid()
+                    or source_stat.st_gid != 1000):
+                raise RuntimeError("candidate source directory has an unsafe owner or type")
+            source_dir.chmod(stat.S_IMODE(source_stat.st_mode) | 0o070)
+            _link_candidate_input(source_dir, self.workspace)
+        if (candidate_socket and os.environ.get("LIGHTNING_V511_CAMPAIGN_ID")
+                and os.environ.get("LIGHTNING_DIRECT_FIRST_THREE", "1") == "1"):
+            raise RuntimeError("v5.1.1 campaign cannot bypass scheduler admission with direct candidates")
+        if candidate_socket and os.environ.get("LIGHTNING_DIRECT_FIRST_THREE", "1") == "1":
+            direct_result = self._try_direct_candidate(
+                node_id=str(node_id), source=source, result_path=result_path,
+                static_report=static_report, staged_manifest=staged_manifest,
+                predicted_resources=predicted_resources,
+                candidate_socket=candidate_socket, candidate_run_root=candidate_run_root,
+            )
+            if direct_result is not None:
+                _publish_candidate_submission(source_dir, self.workspace, safe_id)
+                return direct_result
+        client = self._ensure_client()
         job = build_mlevolve_job(
             workflow_id=str(self.cfg.exp_name),
             baseline_model_id=f"ml-master:{safe_id}",
@@ -85,16 +296,78 @@ class SchedulerPlugin:
                 "working_dir": str(self.workspace),
                 "result_path": str(result_path),
                 "timeout": int(self.cfg.exec.timeout),
+                "candidate_python_executable": (
+                    os.environ.get("LIGHTNING_CANDIDATE_PYTHON_EXECUTABLE") or sys.executable
+                ),
+                **({
+                    "candidate_runner_socket": candidate_socket,
+                    "candidate_run_root": candidate_run_root,
+                } if candidate_socket else {}),
+                **({"candidate_user": os.environ["LIGHTNING_CANDIDATE_USER"].strip()}
+                   if os.environ.get("LIGHTNING_CANDIDATE_USER", "").strip() else {}),
             },
             task_type="ml_master_candidate",
-            packing_eligible=False,
+            packing_eligible=True,
+            max_epochs=(runtime_estimate.training_epochs if runtime_estimate else None),
+            resource_requirements=predicted_resources,
             metadata={
                 "node_id": str(node_id),
                 "supports_checkpoint_resume": False,
-                **({"perfseer_a10_advisory": prediction} if prediction else {}),
+                "candidate_wall_timeout_seconds": int(self.cfg.exec.timeout),
+                **uw_opaque_risk_reservation_metadata(
+                    _task_key_from_data_dir(getattr(self.cfg, "data_dir", "")),
+                    os.environ.get("LIGHTNING_UW_OPAQUE_VRAM_RISK_MB", ""),
+                ),
+                **({"perfseer_peak_transfer_scope": peak_transfer_scope}
+                   if predicted_resources is not None
+                   and predicted_resources.estimated_vram_mb is not None else {}),
+                **({
+                    "perfseer_candidate_runtime_seconds": runtime_estimate.total_seconds,
+                    "perfseer_candidate_work_score_ms": runtime_estimate.work_score_ms,
+                    "perfseer_runtime_scope": "soft_complete_script",
+                } if runtime_estimate else {}),
+                **({
+                    "perfseer_a10_advisory": prediction,
+                    "perfseer_prediction_scope": "timm_backbone_only",
+                    "perfseer_hardware_transfer": (
+                        ("A10_to_A10G_experimental_proxy"
+                         if peak_transfer_scope == "experimental_a10_backbone_proxy_pilot"
+                         else "A10_to_A10G_empirical_peak")
+                        if predicted_resources is not None
+                        and predicted_resources.estimated_vram_mb is not None
+                        else "A10_to_A10G_uncalibrated"
+                    ),
+                } if prediction else {}),
+                **({"perfseer_unavailable_reason": prediction_error} if prediction_error else {}),
+                **({"perfseer_a10g_advisory": a10g_advisory} if a10g_advisory else {}),
+                **({"perfseer_a10g_unavailable_reason": a10g_prediction_error}
+                   if a10g_prediction_error else {}),
             },
         )
-        submitted = client.submit(job)
+        from Preflight_checker.plugin import submit_with_speculation
+
+        submitted, preflight_decision = submit_with_speculation(
+            client, job, submitted_source, source, self.workspace, str(node_id), static_report,
+            execution_timeout_seconds=int(self.cfg.exec.timeout),
+            staged_manifest=staged_manifest,
+        )
+        if submitted is None:
+            status = preflight_decision.get("status") if preflight_decision else None
+            if status not in {
+                "staged_static_rejected", "staged_contract_missing", "staged_rejected",
+            }:
+                raise RuntimeError(f"Preflight submission failed: {preflight_decision!r}")
+            return ExecutionResult(
+                term_out=[f"Preflight did not submit candidate: {preflight_decision!r}"],
+                exec_time=0.0,
+                exc_type="PreflightRejected",
+                exc_info={
+                    "scheduler_started": False,
+                    "preflight_status": preflight_decision.get("status") if preflight_decision else None,
+                    "preflight_reason": preflight_decision.get("reason") if preflight_decision else None,
+                },
+                exc_stack=[],
+            )
         while True:
             state = client.inspect(submitted.job_id)
             if state is None:
@@ -104,8 +377,23 @@ class SchedulerPlugin:
             if not client.scheduler_service_active():
                 raise RuntimeError("Scheduler service stopped while ML-Master job was queued")
             time.sleep(0.5)
+        if preflight_decision is not None and preflight_decision["status"] in {
+            "probe_rejected", "staged_rejected",
+        }:
+            started = bool(getattr(state, "started_at", None))
+            staged = preflight_decision["status"] == "staged_rejected"
+            return ExecutionResult(
+                term_out=[f"Preflight rejected candidate: {preflight_decision!r}"],
+                exec_time=0.0,
+                exc_type=("StagedPreflightFailed" if staged else "CPUProbeFailed") if started else "PreflightRejected",
+                exc_info={"report_path": str(self.workspace / "preflight" / str(node_id) / ("decision.json" if staged else "report.json")),
+                          "scheduler_job_id": submitted.job_id, "scheduler_started": started},
+                exc_stack=[],
+            )
         if result_path.exists():
             result = json.loads(result_path.read_text(encoding="utf-8"))
+            if candidate_socket:
+                _publish_candidate_submission(source_dir, self.workspace, safe_id)
             return ExecutionResult(
                 term_out=list(result.get("term_out") or []),
                 exec_time=float(result.get("exec_time") or 0.0),
@@ -116,6 +404,95 @@ class SchedulerPlugin:
         raise RuntimeError(
             f"Scheduler job {submitted.job_id} ended {state.status.value}: {state.status_reason}"
         )
+
+    def _try_direct_candidate(
+        self, *, node_id: str, source: Path, result_path: Path,
+        static_report: dict[str, Any] | None, staged_manifest: Path | None,
+        predicted_resources: Any, candidate_socket: str, candidate_run_root: str,
+    ):
+        """Use a reserved direct slot before starting the overflow scheduler."""
+        from interpreter.interpreter_parallel import ExecutionResult
+        from localml_scheduler.execution.direct_admission import SharedDirectAdmission
+        from localml_scheduler.execution.direct_campaign import run_prepared_direct
+        from Preflight_checker.plugin import (
+            immutable_candidate_staged_spec, staged_spec_from_environment,
+        )
+
+        if static_report is None or static_report.get("admitted") is not True:
+            raise RuntimeError("direct route requires the successful static check")
+        if staged_manifest is None:
+            return ExecutionResult(
+                term_out=["Staged CPU manifest unavailable; candidate was not executed."],
+                exec_time=0.0,
+                exc_type="PreflightRejected",
+                exc_info={"scheduler_started": False, "direct_started": False,
+                          "preflight_status": "staged_contract_missing"},
+                exc_stack=[],
+            )
+        budget_text = os.environ.get("LIGHTNING_DIRECT_MEMORY_BUDGET_MB", "").strip()
+        fallback_text = os.environ.get("LIGHTNING_DIRECT_FALLBACK_PEAK_MB", "").strip()
+        if not budget_text or not fallback_text:
+            raise RuntimeError("direct route requires verified memory budget and fallback peak")
+        budget = float(budget_text)
+        fallback_peak = float(fallback_text)
+        estimated_peak = getattr(predicted_resources, "estimated_vram_mb", None)
+        peak_mb = max(fallback_peak, float(estimated_peak)) if estimated_peak is not None else fallback_peak
+        direct_slots = int(self.cfg.exec.max_parallel_run)
+        admission = SharedDirectAdmission(
+            Path(candidate_run_root) / "direct_admission.sqlite",
+            memory_budget_mb=budget, direct_slots=direct_slots,
+        )
+        staged_factory = (
+            immutable_candidate_staged_spec
+            if _task_key_from_data_dir(getattr(self.cfg, "data_dir", ""))
+            in {"cassava-leaf-disease-classification",
+                "uw-madison-gi-tract-image-segmentation"}
+            else staged_spec_from_environment
+        )
+        staged = staged_factory(staged_manifest, self.workspace, source)
+        decision, payload = run_prepared_direct(
+            admission, node_id, peak_mb, source, Path(candidate_run_root),
+            self.workspace, Path(candidate_socket), int(self.cfg.exec.timeout),
+            static_report, staged,
+        )
+        if decision == "scheduler":
+            return None
+        if decision != "direct":
+            raise RuntimeError(f"direct candidate admission failed: {decision}")
+        preflight_decision, isolated = payload
+        if isolated is None:
+            result = ExecutionResult(
+                term_out=[f"Preflight did not start candidate: {preflight_decision!r}"],
+                exec_time=0.0, exc_type="PreflightRejected",
+                exc_info={"scheduler_started": False, "direct_started": False,
+                          "preflight_status": preflight_decision.get("status")},
+                exc_stack=[],
+            )
+        else:
+            output = (isolated.stdout + isolated.stderr).splitlines(keepends=True) or [""]
+            exc_type = (
+                "StagedPreflightFailed" if preflight_decision.get("status") == "staged_rejected" else
+                "CandidateCancelled" if isolated.cancelled else
+                "TimeoutError" if isolated.timed_out else
+                "RuntimeError" if isolated.exit_code != 0 else None
+            )
+            result = ExecutionResult(
+                term_out=output, exec_time=isolated.elapsed_seconds,
+                exc_type=exc_type,
+                exc_info={"direct_started": True, "direct_node_id": node_id,
+                          "candidate_exit_code": isolated.exit_code,
+                          "candidate_timed_out": isolated.timed_out,
+                          "candidate_cancelled": isolated.cancelled,
+                          "report_path": str(self.workspace / "preflight" / node_id / "decision.json"),
+                          "preflight_status": preflight_decision.get("status")},
+                exc_stack=[],
+            )
+        result_path.write_text(json.dumps({
+            "term_out": result.term_out, "exec_time": result.exec_time,
+            "exc_type": result.exc_type, "exc_info": result.exc_info,
+            "exc_stack": result.exc_stack,
+        }, sort_keys=True) + "\n", encoding="utf-8")
+        return result
 
     def close(self) -> None:
         if self.service is not None:

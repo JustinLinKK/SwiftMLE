@@ -7,18 +7,16 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import logging
-import math
 import multiprocessing
 from pathlib import Path
 import sys
-import time
 from typing import Any, Sequence
 
+from .job_contract import prediction_metadata
 from ..config import PredictionSettings
 from ..domain import TrainingJob
 from ..hardware import HardwareProfile
 from .source_worker import convert_source_options_worker, convert_source_worker
-from .v32_source_worker import predict_v32_source_options_worker
 
 
 LOGGER = logging.getLogger(__name__)
@@ -31,41 +29,25 @@ class JobPredictionError(RuntimeError):
     """One job could not be converted or predicted and must use branch profiling."""
 
 
-class JobPredictionPending(JobPredictionError):
-    """Source capture is running; the scheduler must retry on a later tick."""
-
-
-@dataclass
-class _PendingV32Capture:
-    receiver: Any
-    process: Any
-    keys: tuple[str, ...]
-    deadline: float
-
-
 @dataclass(frozen=True)
 class ModelSpecification:
     source_path: Path
-    working_directory: Path
     entry: str
     input_shapes: tuple[tuple[int, ...], ...]
     input_dtypes: tuple[str, ...]
     precision: str
     constructor_args: tuple[Any, ...]
     constructor_kwargs: dict[str, Any]
-    steps_per_epoch: int | None = None
 
     def worker_request(self) -> dict[str, Any]:
         return {
             "source_path": str(self.source_path),
-            "working_directory": str(self.working_directory),
             "entry": self.entry,
             "input_shapes": [list(shape) for shape in self.input_shapes],
             "input_dtypes": list(self.input_dtypes),
             "precision": self.precision,
             "constructor_args": list(self.constructor_args),
             "constructor_kwargs": self.constructor_kwargs,
-            "steps_per_epoch": self.steps_per_epoch,
         }
 
 
@@ -105,8 +87,8 @@ def _resolve_shapes(raw_shapes: Sequence[Sequence[Any]], batch_size: int) -> tup
     return tuple(resolved)
 
 
-def model_specification_for_job(job: TrainingJob, batch_size: int) -> ModelSpecification:
-    metadata = dict(job.metadata.get("perfseer_model") or {})
+def source_path_for_job(job: TrainingJob) -> Path:
+    metadata = prediction_metadata(job)
     source_value = (
         metadata.get("source_path")
         or job.metadata.get("architecture_source")
@@ -120,18 +102,30 @@ def model_specification_for_job(job: TrainingJob, batch_size: int) -> ModelSpeci
         source_path = (Path.cwd() / source_path).resolve()
     if not source_path.is_file() or source_path.suffix != ".py":
         raise JobPredictionError(f"model source is not a Python file: {source_path}")
-    raw_working_directory = job.config.runner_kwargs.get("working_dir")
-    working_directory = (
-        Path(str(raw_working_directory)).expanduser()
-        if raw_working_directory
-        else source_path.parent
-    )
-    if not working_directory.is_absolute():
-        working_directory = (Path.cwd() / working_directory).resolve()
-    if not working_directory.is_dir():
-        raise JobPredictionError(
-            f"model execution directory is not a directory: {working_directory}"
-        )
+    return source_path.resolve()
+
+
+def precision_for_job(job: TrainingJob) -> str:
+    metadata = prediction_metadata(job)
+    contract = metadata.get("workload_contract") or {}
+    declared = ((contract.get("training") or {}).get("precision") or contract.get("precision") or metadata.get("precision")
+                or job.metadata.get("precision") or job.metadata.get("precision_mode"))
+    if declared is None and job.metadata.get("uses_amp"):
+        raise JobPredictionError("uses_amp requires an explicit precision_mode (bf16 or fp16)")
+    return _normalize_precision(declared)
+
+
+def released_source_request(job: TrainingJob, batch_size: int) -> dict[str, Any]:
+    """A versioned workload adapter need not masquerade as a tensor factory."""
+    metadata = prediction_metadata(job)
+    if metadata.get("workload_contract"):
+        return {"source_path": str(source_path_for_job(job)), "precision": precision_for_job(job)}
+    return model_specification_for_job(job, batch_size).worker_request()
+
+
+def model_specification_for_job(job: TrainingJob, batch_size: int) -> ModelSpecification:
+    metadata = prediction_metadata(job)
+    source_path = source_path_for_job(job)
 
     raw_shapes = metadata.get("input_shapes")
     if raw_shapes is None:
@@ -148,37 +142,14 @@ def model_specification_for_job(job: TrainingJob, batch_size: int) -> ModelSpeci
     if len(input_dtypes) != len(input_shapes):
         raise JobPredictionError("input_dtypes must contain one value or match input_shapes")
 
-    raw_steps_per_epoch = metadata.get("steps_per_epoch") or job.metadata.get(
-        "steps_per_epoch"
-    )
-    try:
-        steps_per_epoch = int(raw_steps_per_epoch)
-    except (TypeError, ValueError):
-        steps_per_epoch = 0
-    if steps_per_epoch <= 0:
-        raw_dataset_size = metadata.get("dataset_size") or job.metadata.get(
-            "dataset_size"
-        )
-        try:
-            dataset_size = int(raw_dataset_size)
-        except (TypeError, ValueError):
-            dataset_size = 0
-        steps_per_epoch = (
-            int(math.ceil(dataset_size / max(1, int(batch_size))))
-            if dataset_size > 0
-            else 0
-        )
-
     return ModelSpecification(
         source_path=source_path,
-        working_directory=working_directory,
         entry=str(metadata.get("entry") or "build_model"),
         input_shapes=input_shapes,
         input_dtypes=input_dtypes,
-        precision=_normalize_precision(metadata.get("precision") or job.metadata.get("precision")),
+        precision=precision_for_job(job),
         constructor_args=tuple(metadata.get("constructor_args") or ()),
         constructor_kwargs=dict(metadata.get("constructor_kwargs") or {}),
-        steps_per_epoch=steps_per_epoch or None,
     )
 
 
@@ -197,31 +168,27 @@ class MLVramPredictor:
         self._cache: OrderedDict[str, Any] = OrderedDict()
         self._job_values: dict[str, float] = {}
         self._job_epoch_seconds: dict[str, float] = {}
-        self._v32_predictions: dict[str, dict[str, float]] = {}
-        self._v32_pending_capture: _PendingV32Capture | None = None
         self._job_failures: dict[str, str] = {}
         self._target_names: tuple[str, ...] = ()
         self.last_sources: dict[str, str] = {}
         self.last_errors: dict[str, str] = {}
+        self.requires_branch_memory = False
+        self.uses_predicted_profiles = bool(settings.student_release_path)
+        self.requires_measured_runtime = bool(settings.student_release_path)
+        self._released = None
         self._initialize()
-
-    def close(self) -> None:
-        """Release an unfinished source-capture worker without delaying shutdown."""
-        pending = self._v32_pending_capture
-        self._v32_pending_capture = None
-        if pending is None:
-            return
-        try:
-            pending.receiver.close()
-        finally:
-            if pending.process.is_alive():
-                pending.process.terminate()
-            pending.process.join(timeout=0.0)
 
     def _initialize(self) -> None:
         try:
-            if self.settings.v32_source_root:
-                self._initialize_v32()
+            if self.settings.student_release_path:
+                if self.settings.registry_path or self.settings.test_override_enabled:
+                    raise ValueError("student_release_path cannot be combined with a registry or test override")
+                from .released_student import ReleasedStudentRuntime
+                self._released = ReleasedStudentRuntime(self.settings.student_release_path, self.settings, self.hardware)
+                self._runtime = self._released
+                self.model_id = self._released.model_id
+                self.artifact_hash = self._released.artifact_hash
+                self._target_names = tuple(self._released.contract["targets"])
                 self.available = True
                 return
             if not PERFSEER_SRC.is_dir():
@@ -257,6 +224,9 @@ class MLVramPredictor:
             if not artifact_path.is_file():
                 raise RuntimeError(f"predictor artifact is missing: {artifact_path}")
             self.artifact_hash = sha256(artifact_path.read_bytes()).hexdigest()
+            import torch
+
+            torch.set_num_threads(self.settings.cpu_threads)
             self._runtime = StudentRuntime(artifact_path, train_mem_index=train_mem_index)
             self._encoded_type = EncodedGraph
             self._smoke_test_runtime()
@@ -264,204 +234,6 @@ class MLVramPredictor:
         except Exception as exc:
             self.unavailable_reason = f"{type(exc).__name__}: {exc}"
             LOGGER.warning("ML predictor unavailable; using branch profiles: %s", self.unavailable_reason)
-
-    def _initialize_v32(self) -> None:
-        """Validate the external v3.2 package before any source capture runs."""
-        source_root = Path(str(self.settings.v32_source_root)).expanduser().resolve()
-        artifact_path = Path(str(self.settings.v32_artifact_path)).expanduser().resolve()
-        if not source_root.is_dir():
-            raise RuntimeError(f"PerfSeer v3.2 source is missing: {source_root}")
-        if not artifact_path.is_file():
-            raise RuntimeError(f"PerfSeer v3.2 artifact is missing: {artifact_path}")
-        if str(source_root) not in sys.path:
-            sys.path.insert(0, str(source_root))
-        import torch
-
-        artifact = torch.load(artifact_path, map_location="cpu", weights_only=False)
-        target_names = tuple(str(name) for name in artifact.get("target_names") or ())
-        required_targets = {"train_epoch_ms", "train_peak_vram_mib"}
-        if artifact.get("version") != "perfseer_v32_checkpoint_v2":
-            raise RuntimeError("predictor artifact is not a PerfSeer v3.2 checkpoint")
-        if not required_targets.issubset(target_names):
-            raise RuntimeError("v3.2 artifact lacks scheduler time or peak-VRAM targets")
-        self.model_id = "perfseer_v32_student"
-        self.artifact_hash = sha256(artifact_path.read_bytes()).hexdigest()
-        self._target_names = target_names
-        self._runtime = "v32"
-
-    def _predict_v32_options(
-        self,
-        job: TrainingJob,
-        specifications: list[ModelSpecification],
-        keys: list[str],
-    ) -> None:
-        missing = [index for index, key in enumerate(keys) if key not in self._v32_predictions]
-        if not missing:
-            return
-        if self.settings.v32_async_source_capture:
-            self._poll_v32_capture()
-            missing = [index for index, key in enumerate(keys) if key not in self._v32_predictions]
-            if not missing:
-                return
-        # Once the baseline batch has an estimate, let the planner admit that
-        # unchanged training configuration.  Capturing every optional batch
-        # variant serially would keep the entire queue cold.
-        if any(key in self._v32_predictions for key in keys):
-            return
-        missing = self._v32_primary_capture_indices(job, specifications, missing)
-        if self.settings.v32_async_source_capture:
-            if self._v32_pending_capture is not None:
-                raise JobPredictionPending("v3.2 source capture is still running")
-            self._start_v32_capture(specifications, keys, missing)
-            raise JobPredictionPending("v3.2 source capture started")
-        context = multiprocessing.get_context("spawn")
-        receiver, sender = context.Pipe(duplex=False)
-        process = context.Process(
-            target=predict_v32_source_options_worker,
-            args=(
-                sender,
-                str(self.settings.v32_source_root),
-                str(self.settings.v32_artifact_path),
-                [specifications[index].worker_request() for index in missing],
-                self.settings.v32_capture_device,
-            ),
-            # Candidate modules may construct DataLoader workers at import
-            # time.  A daemon process cannot create those children, whereas
-            # this bounded worker is joined/terminated explicitly below.
-            daemon=False,
-        )
-        process.start()
-        sender.close()
-        timeout_seconds = self.settings.conversion_timeout_seconds * max(1, len(missing))
-        try:
-            if not receiver.poll(timeout_seconds):
-                process.terminate()
-                process.join(timeout=2.0)
-                raise JobPredictionError(f"v3.2 source capture exceeded {timeout_seconds:.1f}s")
-            response = receiver.recv()
-        except EOFError as exc:
-            raise JobPredictionError("v3.2 source worker exited without a result") from exc
-        finally:
-            receiver.close()
-            if process.is_alive():
-                process.join(timeout=2.0)
-            if process.is_alive():
-                process.terminate()
-                process.join(timeout=2.0)
-        if not response.get("ok"):
-            raise JobPredictionError(str(response.get("error") or "v3.2 source capture failed"))
-        predictions = list(response.get("predictions") or [])
-        if len(predictions) != len(missing):
-            raise JobPredictionError("v3.2 source worker returned an incomplete option set")
-        for index, prediction in zip(missing, predictions, strict=True):
-            peak_vram = float(prediction["train_peak_vram_mib"])
-            epoch_ms = float(prediction["train_epoch_ms"])
-            if not (0.0 < peak_vram < float("inf") and 0.0 < epoch_ms < float("inf")):
-                raise JobPredictionError("v3.2 prediction is non-positive or non-finite")
-            self._v32_predictions[keys[index]] = {
-                "train_peak_vram_mib": peak_vram,
-                "train_epoch_ms": epoch_ms,
-            }
-
-    @staticmethod
-    def _v32_primary_capture_indices(
-        job: TrainingJob,
-        specifications: list[ModelSpecification],
-        missing: list[int],
-    ) -> list[int]:
-        """Capture only the candidate's existing training batch at cold start."""
-        configured_batch = job.config.runner_kwargs.get(
-            "batch_size", job.requested_batch_size
-        )
-        try:
-            configured_batch = int(configured_batch)
-        except (TypeError, ValueError):
-            configured_batch = None
-        if configured_batch is not None:
-            for index in missing:
-                shapes = specifications[index].input_shapes
-                if shapes and int(shapes[0][0]) == configured_batch:
-                    return [index]
-        return [missing[0]]
-
-    def _start_v32_capture(
-        self,
-        specifications: list[ModelSpecification],
-        keys: list[str],
-        missing: list[int],
-    ) -> None:
-        """Start one CPU-side V3.2 capture and return immediately to the service."""
-        context = multiprocessing.get_context("spawn")
-        receiver, sender = context.Pipe(duplex=False)
-        process = context.Process(
-            target=predict_v32_source_options_worker,
-            args=(
-                sender,
-                str(self.settings.v32_source_root),
-                str(self.settings.v32_artifact_path),
-                [specifications[index].worker_request() for index in missing],
-                self.settings.v32_capture_device,
-            ),
-            daemon=False,
-        )
-        process.start()
-        sender.close()
-        timeout_seconds = self.settings.conversion_timeout_seconds * max(1, len(missing))
-        self._v32_pending_capture = _PendingV32Capture(
-            receiver=receiver,
-            process=process,
-            keys=tuple(keys[index] for index in missing),
-            deadline=time.monotonic() + timeout_seconds,
-        )
-
-    def _poll_v32_capture(self) -> None:
-        """Consume a ready capture result without blocking the scheduler tick."""
-        pending = self._v32_pending_capture
-        if pending is None:
-            return
-        if not pending.receiver.poll(0.0):
-            # A child can die before it writes to the pipe (for example while
-            # importing a generated source).  Waiting for the nominal timeout
-            # leaves Scheduler status permanently "pending" even though no
-            # capture is running.  Surface that condition immediately so the
-            # caller can record a fallback and continue admission.
-            if not pending.process.is_alive():
-                self._v32_pending_capture = None
-                pending.receiver.close()
-                pending.process.join(timeout=0.0)
-                raise JobPredictionError("v3.2 source worker exited without a result")
-            if time.monotonic() < pending.deadline:
-                return
-            self._v32_pending_capture = None
-            pending.receiver.close()
-            if pending.process.is_alive():
-                pending.process.terminate()
-            pending.process.join(timeout=0.0)
-            raise JobPredictionError("v3.2 source capture exceeded its configured deadline")
-        self._v32_pending_capture = None
-        try:
-            response = pending.receiver.recv()
-        except EOFError as exc:
-            raise JobPredictionError("v3.2 source worker exited without a result") from exc
-        finally:
-            pending.receiver.close()
-            if pending.process.is_alive():
-                pending.process.terminate()
-            pending.process.join(timeout=0.0)
-        if not response.get("ok"):
-            raise JobPredictionError(str(response.get("error") or "v3.2 source capture failed"))
-        predictions = list(response.get("predictions") or [])
-        if len(predictions) != len(pending.keys):
-            raise JobPredictionError("v3.2 source worker returned an incomplete option set")
-        for key, prediction in zip(pending.keys, predictions, strict=True):
-            peak_vram = float(prediction["train_peak_vram_mib"])
-            epoch_ms = float(prediction["train_epoch_ms"])
-            if not (0.0 < peak_vram < float("inf") and 0.0 < epoch_ms < float("inf")):
-                raise JobPredictionError("v3.2 prediction is non-positive or non-finite")
-            self._v32_predictions[key] = {
-                "train_peak_vram_mib": peak_vram,
-                "train_epoch_ms": epoch_ms,
-            }
 
     def _smoke_test_runtime(self) -> None:
         import torch
@@ -481,14 +253,12 @@ class MLVramPredictor:
         source_digest = sha256(specification.source_path.read_bytes()).hexdigest()
         payload = {
             "source_sha256": source_digest,
-            "working_directory": str(specification.working_directory),
             "entry": specification.entry,
             "input_shapes": specification.input_shapes,
             "input_dtypes": specification.input_dtypes,
             "precision": specification.precision,
             "constructor_args": specification.constructor_args,
             "constructor_kwargs": specification.constructor_kwargs,
-            "steps_per_epoch": specification.steps_per_epoch,
             "artifact_sha256": self.artifact_hash,
         }
         return sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
@@ -504,7 +274,7 @@ class MLVramPredictor:
         receiver, sender = context.Pipe(duplex=False)
         process = context.Process(
             target=convert_source_worker,
-            args=(sender, str(PERFSEER_SRC), specification.worker_request()),
+            args=(sender, str(PERFSEER_SRC), {**specification.worker_request(), "cpu_threads": self.settings.cpu_threads}),
             daemon=True,
         )
         process.start()
@@ -564,7 +334,7 @@ class MLVramPredictor:
             receiver, sender = context.Pipe(duplex=False)
             process = context.Process(
                 target=convert_source_options_worker,
-                args=(sender, str(PERFSEER_SRC), [spec.worker_request() for _, spec, _ in missing]),
+                args=(sender, str(PERFSEER_SRC), [{**spec.worker_request(), "cpu_threads": self.settings.cpu_threads} for _, spec, _ in missing]),
                 daemon=True,
             )
             process.start()
@@ -624,53 +394,21 @@ class MLVramPredictor:
 
     def predict_avg_vram_options(self, job: TrainingJob, batch_sizes: Sequence[int]) -> dict[int, float]:
         """Predict all requested batches with one trace/conversion bundle."""
+        if getattr(self, "_released", None) is not None:
+            return {batch: values[4] for batch, values in self._released_options(job, batch_sizes).items()}
         if not self.available:
             unavailable_error = self.unavailable_reason or "ML predictor unavailable"
             self.last_sources[job.job_id] = "branch_profile"
             self.last_errors[job.job_id] = unavailable_error
             raise JobPredictionError(unavailable_error)
         ordered_sizes = [int(value) for value in dict.fromkeys(batch_sizes)]
-        try:
-            specifications = [
-                model_specification_for_job(job, batch_size)
-                for batch_size in ordered_sizes
-            ]
-        except Exception as exc:
-            prediction_error = (
-                exc
-                if isinstance(exc, JobPredictionError)
-                else JobPredictionError(f"{type(exc).__name__}: {exc}")
-            )
-            self.last_sources[job.job_id] = "branch_profile"
-            self.last_errors[job.job_id] = str(prediction_error)
-            raise prediction_error
+        specifications = [model_specification_for_job(job, batch_size) for batch_size in ordered_sizes]
         keys = [self._prediction_key(job, batch_size, spec) for batch_size, spec in zip(ordered_sizes, specifications, strict=True)]
         failed = next((self._job_failures[key] for key in keys if key in self._job_failures), None)
         if failed is not None:
             self.last_sources[job.job_id] = "branch_profile"
             self.last_errors[job.job_id] = failed
             raise JobPredictionError(failed)
-        if self._runtime == "v32":
-            try:
-                self._predict_v32_options(job, specifications, keys)
-            except JobPredictionPending as exc:
-                self.last_sources[job.job_id] = "branch_profile"
-                self.last_errors[job.job_id] = str(exc)
-                raise
-            except Exception as exc:
-                prediction_error = exc if isinstance(exc, JobPredictionError) else JobPredictionError(f"{type(exc).__name__}: {exc}")
-                for key in keys:
-                    self._job_failures[key] = str(prediction_error)
-                self.last_sources[job.job_id] = "branch_profile"
-                self.last_errors[job.job_id] = str(prediction_error)
-                raise prediction_error
-            self.last_sources[job.job_id] = "ml_predictor"
-            self.last_errors.pop(job.job_id, None)
-            return {
-                batch_size: self._v32_predictions[key]["train_peak_vram_mib"]
-                for batch_size, key in zip(ordered_sizes, keys, strict=True)
-                if key in self._v32_predictions
-            }
         missing_indices = [index for index, key in enumerate(keys) if key not in self._job_values]
         try:
             missing_encoded = (
@@ -699,44 +437,23 @@ class MLVramPredictor:
         return self.predict_avg_vram_options(job, [batch_size])[int(batch_size)]
 
     def predict_seconds_per_epoch_options(self, job: TrainingJob, batch_sizes: Sequence[int]) -> dict[int, float]:
-        """Return scheduler-grade epoch predictions when the artifact explicitly declares them.
+        """Return nominal epoch seconds for diagnostics/legacy callers.
 
-        The unsupported ``train_time`` target is deliberately not accepted because
-        it is not a measured full-epoch label.
+        Released students require measured runtime for duration-based admission:
+        their epoch output is a step-derived cost, not a calibrated wall-clock ETA.
+        Use predict_epoch_cost_options for ranking. The unsupported ``train_time``
+        target is deliberately not accepted as a full-epoch label.
         """
+        if getattr(self, "_released", None) is not None:
+            return {batch: values[2] / 1000.0 for batch, values in self._released_options(job, batch_sizes).items()}
         if "train_epoch_ms" not in self._target_names:
             raise JobPredictionError("predictor artifact does not expose train_epoch_ms")
         if not self.available:
             raise JobPredictionError(self.unavailable_reason or "ML predictor unavailable")
         epoch_index = self._target_names.index("train_epoch_ms")
         ordered_sizes = [int(value) for value in dict.fromkeys(batch_sizes)]
-        try:
-            specifications = [
-                model_specification_for_job(job, batch_size)
-                for batch_size in ordered_sizes
-            ]
-        except Exception as exc:
-            prediction_error = (
-                exc
-                if isinstance(exc, JobPredictionError)
-                else JobPredictionError(f"{type(exc).__name__}: {exc}")
-            )
-            self.last_sources[job.job_id] = "branch_profile"
-            self.last_errors[job.job_id] = str(prediction_error)
-            raise prediction_error
+        specifications = [model_specification_for_job(job, batch_size) for batch_size in ordered_sizes]
         keys = [self._prediction_key(job, batch_size, spec) for batch_size, spec in zip(ordered_sizes, specifications, strict=True)]
-        if self._runtime == "v32":
-            try:
-                self._predict_v32_options(job, specifications, keys)
-            except Exception as exc:
-                if isinstance(exc, JobPredictionError):
-                    raise
-                raise JobPredictionError(f"{type(exc).__name__}: {exc}") from exc
-            return {
-                batch_size: self._v32_predictions[key]["train_epoch_ms"] / 1000.0
-                for batch_size, key in zip(ordered_sizes, keys, strict=True)
-                if key in self._v32_predictions
-            }
         missing = [index for index, key in enumerate(keys) if key not in self._job_epoch_seconds]
         try:
             encoded_options = self._convert_many([specifications[index] for index in missing]) if missing else []
@@ -752,3 +469,54 @@ class MLVramPredictor:
                 raise
             raise JobPredictionError(f"{type(exc).__name__}: {exc}") from exc
         return {batch_size: self._job_epoch_seconds[key] for batch_size, key in zip(ordered_sizes, keys, strict=True)}
+
+    def _released_options(self, job, batch_sizes):
+        try:
+            values = self._released.predict_options(job, batch_sizes)
+            self.last_sources[job.job_id] = "ml_predictor"
+            self.last_errors.pop(job.job_id, None)
+            return values
+        except Exception as exc:
+            self.last_sources[job.job_id] = "branch_profile"
+            self.last_errors[job.job_id] = str(exc)
+            raise JobPredictionError(str(exc)) from exc
+
+    def predict_busy_percent_options(self, job, batch_sizes):
+        """Compatibility API: nominal NVML proxy scale, suitable for ordering only."""
+        return self.predict_busy_indicator_options(job, batch_sizes)
+
+    def predict_epoch_cost_options(self, job, batch_sizes):
+        """Step-derived epoch cost for ordering on the selected hardware/model.
+
+        Scale is nominal milliseconds; no measured wall-clock calibration is
+        implied. Multiplying by remaining epochs gives a remaining-work proxy.
+        """
+        if self._released is None:
+            raise JobPredictionError("released hardware student is unavailable")
+        return {batch: values[2] for batch, values in self._released_options(job, batch_sizes).items()}
+
+    def predict_profile_options(self, job, batch_sizes):
+        """Input-only virtual profiles; never recorded as measured observations."""
+        from ..scheduler.feedback_objective import derived_solo_slope
+        if self._released is None:
+            raise JobPredictionError("released hardware student is unavailable")
+        return {batch: {
+            "kind": "predicted_workload", "artifact_sha256": self.artifact_hash,
+            "hardware": self._released.contract["trained_hardware"],
+            "batch_size": batch, "job_signature": job.packing.signature or job.job_id,
+            "step_cost": values[0], "epoch_cost": values[2], "busy_indicator": values[3],
+            "avg_vram_mib": values[4], "peak_vram_mib": max(values[4:6]),
+            "calibration": "uncalibrated_prior", "requires_online_validation": True,
+            "derived_solo_slope": {
+                "value": derived_solo_slope(values[0]), "unit": "updates_per_second",
+                "source": "reciprocal_wall_step_prediction",
+                "step_semantics": "nominal_optimizer_update",
+                "artifact_sha256": self.artifact_hash, "calibration": "uncalibrated_prior",
+            },
+        } for batch, values in self._released_options(job, batch_sizes).items()}
+
+    def predict_busy_indicator_options(self, job, batch_sizes):
+        """Workload heaviness proxy; never sum it or infer GPU capacity from it."""
+        if self._released is None:
+            raise JobPredictionError("released hardware student is unavailable")
+        return {batch: values[3] for batch, values in self._released_options(job, batch_sizes).items()}

@@ -1,4 +1,4 @@
-"""Lightweight GPU telemetry sampling via ``nvidia-smi``."""
+"""Persistent NVML telemetry with a best-effort ``nvidia-smi`` fallback."""
 
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ class GpuTelemetrySummary:
 
 @dataclass(slots=True)
 class MemoryAdmissionGate:
-    """Rolling-average admission hysteresis; it never pauses active work."""
+    """Immediate high-water admission stop; rolling hysteresis only for reopening."""
 
     stop_fraction: float = 0.90
     resume_fraction: float = 0.85
@@ -67,11 +67,9 @@ class MemoryAdmissionGate:
     samples: list[GpuTelemetrySample] = field(default_factory=list)
     below_resume_since: datetime | None = None
     average_fraction: float | None = None
-    observation_started_at: datetime | None = None
 
     def update(self, sample: GpuTelemetrySample) -> str | None:
         captured = parse_timestamp(sample.captured_at) or datetime.now(timezone.utc)
-        self.observation_started_at = self.observation_started_at or captured
         cutoff = captured.timestamp() - self.window_seconds
         self.samples.append(sample)
         self.samples = [item for item in self.samples if (parse_timestamp(item.captured_at) or captured).timestamp() >= cutoff]
@@ -80,13 +78,14 @@ class MemoryAdmissionGate:
             self.average_fraction = None
             return None
         self.average_fraction = sum(fractions) / len(fractions)
-        complete_window = (
-            self.observation_started_at is not None
-            and (captured - self.observation_started_at).total_seconds()
-            >= self.window_seconds
+        oldest = min(
+            (parse_timestamp(item.captured_at) or captured for item in self.samples),
+            default=captured,
         )
+        complete_window = (captured - oldest).total_seconds() >= self.window_seconds
         if self.is_open:
-            if complete_window and self.average_fraction >= self.stop_fraction:
+            current_fraction = sample.memory_used_mb / sample.memory_total_mb if sample.memory_total_mb > 0 else 0.0
+            if current_fraction >= self.stop_fraction or (complete_window and self.average_fraction >= self.stop_fraction):
                 self.is_open = False
                 self.below_resume_since = None
                 return "closed"
@@ -109,11 +108,46 @@ class NvidiaSmiTelemetrySampler:
         self.device_index = device_index
         self.device_selector = physical_cuda_device_selector(device_index)
         self._binary = _resolve_nvidia_smi()
+        self._nvml = None
+        self._handle = None
+        try:
+            import pynvml
+
+            pynvml.nvmlInit()
+            self._nvml = pynvml
+            self._handle = (
+                pynvml.nvmlDeviceGetHandleByIndex(int(self.device_selector))
+                if self.device_selector.isdigit()
+                else pynvml.nvmlDeviceGetHandleByUUID(self.device_selector)
+            )
+        except Exception:
+            self.close()
+
+    def close(self) -> None:
+        if self._nvml is not None:
+            try:
+                self._nvml.nvmlShutdown()
+            except Exception:
+                pass
+            self._nvml = None
+            self._handle = None
 
     def available(self) -> bool:
-        return self._binary is not None
+        return self._handle is not None or self._binary is not None
 
     def sample(self) -> GpuTelemetrySample | None:
+        if self._handle is not None:
+            try:
+                memory = self._nvml.nvmlDeviceGetMemoryInfo(self._handle)
+                utilization = self._nvml.nvmlDeviceGetUtilizationRates(self._handle)
+                return GpuTelemetrySample(
+                    memory_used_mb=int(memory.used / (1024 * 1024)),
+                    memory_total_mb=int(memory.total / (1024 * 1024)),
+                    gpu_utilization=float(utilization.gpu) / 100.0,
+                    memory_utilization=float(utilization.memory) / 100.0,
+                )
+            except Exception:
+                self.close()
         if not self._binary:
             return None
         try:

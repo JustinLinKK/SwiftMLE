@@ -1,9 +1,16 @@
-import os
 from typing import List, Dict, Union, Optional, Any
 from openai import OpenAI
 import time
 import logging
 logger = logging.getLogger("ml-master")
+
+
+class EmptyModelResponseError(RuntimeError):
+    """The provider finished without any usable answer text."""
+
+
+class IncompleteModelStreamError(EmptyModelResponseError):
+    """The DeepSeek stream ended before a terminal finish marker."""
 
 
 class LLM:
@@ -145,7 +152,9 @@ class LLM:
         """
         # use function parameters or default values
         temp = temperature if temperature is not None else self.temperature
-        tokens = max_tokens if max_tokens is not None else self.max_tokens
+        tokens = max_tokens if max_tokens is not None else (
+            32768 if self.model_name == "deepseek-flash" else self.max_tokens
+        )
         stops = stop_tokens if stop_tokens is not None else self.stop_tokens
         stream = True
         
@@ -187,10 +196,37 @@ class LLM:
                     response = self.client.chat.completions.create(**params)
 
                     full_text = ""
+                    reasoning_chars = 0
+                    finish_reason = None
                     for chunk in response:
-                        if chunk.choices and chunk.choices[0].delta.content is not None:
-                            full_text += chunk.choices[0].delta.content
+                        if not chunk.choices:
+                            continue
+                        choice = chunk.choices[0]
+                        if choice.delta.content is not None:
+                            full_text += choice.delta.content
+                        reasoning_chars += len(getattr(choice.delta, "reasoning_content", None) or "")
+                        if choice.finish_reason is not None:
+                            finish_reason = choice.finish_reason
+                    if self.model_name == "deepseek-flash" and finish_reason is None:
+                        raise IncompleteModelStreamError(
+                            "incomplete model response "
+                            f"(finish_reason=None, content_chars={len(full_text)}, "
+                            f"reasoning_chars={reasoning_chars})"
+                        )
+                    if not full_text.strip():
+                        raise EmptyModelResponseError(
+                            "empty model response "
+                            f"(finish_reason={finish_reason}, reasoning_chars={reasoning_chars})"
+                        )
                     return full_text
+            except IncompleteModelStreamError:
+                attempt += 1
+                if attempt >= min(self.retry_time, 2):
+                    raise
+                logger.warning("incomplete DeepSeek stream; retrying once")
+                time.sleep(min(self.delay_time, delay_time))
+            except EmptyModelResponseError:
+                raise
             except Exception as e:
                 attempt += 1
                 logger.warning(f"calling llm failed, retrying {attempt}/retry, error message: {e}")
@@ -311,4 +347,3 @@ class LLM:
                     logger.error("LLM call retry limit reached, throwing exception")
                     raise e
                 time.sleep(self.delay_time)
-    

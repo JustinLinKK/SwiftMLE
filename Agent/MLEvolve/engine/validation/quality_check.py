@@ -173,6 +173,10 @@ def validate_submission_content_quality(
                     f"Column '{col}' contains {empty_ratio*100:.1f}% empty values (threshold: {constant_threshold*100}%). "
                     f"The agent must generate real model predictions for all test samples, not leave them empty."
                 )
+            # One or two predictions cannot establish constant-filling behavior.
+            # In particular, a legitimate single-image class label may be 0 or 1.
+            if len(values) <= 2:
+                continue
             if len(values) > 2:
                 value_counts = values.value_counts()
                 if len(value_counts) > 0:

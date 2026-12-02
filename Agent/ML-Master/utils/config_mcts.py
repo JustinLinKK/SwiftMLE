@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 from typing import Hashable, cast, Literal
 
@@ -63,7 +64,6 @@ class DecayConfig:
 @dataclass
 class SearchConfig:
     max_debug_depth: int
-    debug_prob: float
     num_drafts: int
     invalid_metric_upper_bound: int
     metric_improvement_threshold: float
@@ -93,8 +93,8 @@ class AgentConfig:
 @dataclass
 class ExecConfig:
     timeout: int
-    agent_file_name: str
     format_tb_ipython: bool
+    max_parallel_run: int = 3
 
 
 @dataclass
@@ -133,15 +133,27 @@ def _get_next_logindex(dir: Path) -> int:
     return max_index + 1
 
 
+def _discard_obsolete_fields(cfg):
+    """Accept archived configs while dropping fields that never affected execution."""
+    obsolete = (("exec", "agent_file_name"), ("agent.search", "debug_prob"))
+    for section_path, key in obsolete:
+        section = OmegaConf.select(cfg, section_path)
+        if section is not None and key in section:
+            del section[key]
+            logger.warning("Ignoring obsolete config term %s.%s", section_path, key)
+    return cfg
+
+
 def _load_cfg(
-    path: Path = Path(__file__).parent / "config_mcts.yaml", use_cli_args=True
+    path: Path | None = None, use_cli_args=True
 ) -> Config:
+    path = Path(path or os.environ.get("MLMASTER_CONFIG_FILE") or Path(__file__).parent / "config_mcts.yaml")
     cfg = OmegaConf.load(path)
     if use_cli_args:
         cfg = OmegaConf.merge(cfg, OmegaConf.from_cli())
-    return cfg
+    return _discard_obsolete_fields(cfg)
 
-def load_cfg(path: Path = Path(__file__).parent / "config_mcts.yaml") -> Config:
+def load_cfg(path: Path | None = None) -> Config:
     """Load config from .yaml file and CLI args, and set up logging directory."""
     return prep_cfg(_load_cfg(path))
 
@@ -225,10 +237,8 @@ def prep_agent_workspace(cfg: Config):
 def save_run(cfg: Config, journal: Journal):
     cfg.log_dir.mkdir(parents=True, exist_ok=True)
 
-    # filtered_journal = filter_journal(journal)
-    # save journal
-    # serialize.dump_json(journal, cfg.log_dir / "journal.json")
-    # serialize.dump_json(filtered_journal, cfg.log_dir / "filtered_journal.json")
+    # Retain every attempted node, including buggy nodes, for run auditing.
+    serialize.dump_json(journal, cfg.log_dir / "journal.json")
     # save config
     OmegaConf.save(config=cfg, f=cfg.log_dir / "config_mcts.yaml")
     
