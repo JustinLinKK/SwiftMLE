@@ -3,9 +3,36 @@ import logging
 from utils.llm_caller import LLM
 from backend.backend_utils import PromptType, compile_prompt_to_md
 from utils.config_mcts import Config
+from localml_scheduler.adapters.agy_cli import run_agy
 from localml_scheduler.adapters.codex_cli import run_codex
 
 logger = logging.getLogger("ml-master")
+
+_CLI_BACKENDS = {
+    "gpt-6-luna": run_codex,
+    "gemini-4-hydrogen-medium": run_agy,
+}
+
+
+def _call_cli_backend(prompt: PromptType | None, cfg: Config) -> str | None:
+    model = cfg.agent.code.model
+    runner = _CLI_BACKENDS.get(model)
+    if runner is None:
+        return None
+    if isinstance(prompt, str):
+        body = prompt
+    elif isinstance(prompt, list):
+        body = "\n\n".join(
+            f"{message['role'].upper()}:\n{message['content']}" for message in prompt
+        )
+    else:
+        body = compile_prompt_to_md(prompt)
+    cli_prompt = (
+        f"Use only the supplied prompt; do not inspect files or call tools.\n\n{body}"
+        if model == "gemini-4-hydrogen-medium"
+        else body
+    )
+    return runner(cli_prompt, cwd=cfg.workspace_dir).text
 
 def r1_query(
     prompt: PromptType | None,
@@ -14,16 +41,9 @@ def r1_query(
     cfg:Config=None,
     **model_kwargs,
 ):
-    if cfg.agent.code.model == "gpt-6-luna":
-        if isinstance(prompt, str):
-            codex_prompt = prompt
-        elif isinstance(prompt, list):
-            codex_prompt = "\n\n".join(
-                f"{message['role'].upper()}:\n{message['content']}" for message in prompt
-            )
-        else:
-            codex_prompt = compile_prompt_to_md(prompt)
-        return run_codex(codex_prompt, cwd=cfg.workspace_dir).text
+    cli_response = _call_cli_backend(prompt, cfg)
+    if cli_response is not None:
+        return cli_response
     llm = LLM(
         base_url=cfg.agent.code.base_url,
         api_key=cfg.agent.code.api_key,
@@ -69,6 +89,9 @@ def gpt_query(
     cfg:Config=None,
     **model_kwargs,
 ):
+    cli_response = _call_cli_backend(prompt, cfg)
+    if cli_response is not None:
+        return cli_response
     llm = LLM(
         base_url=cfg.agent.code.base_url,
         api_key=cfg.agent.code.api_key,

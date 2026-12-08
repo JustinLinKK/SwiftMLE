@@ -4,8 +4,29 @@ from . import openai as _openai
 from .gemini import FunctionSpec, OutputType, PromptType, compile_prompt_to_md
 from config import Config
 from HWKD.hwkg.routing import with_hardware_prompt
+from localml_scheduler.adapters.agy_cli import run_agy
 from localml_scheduler.adapters.codex_cli import run_codex
 logger = logging.getLogger("MLEvolve")
+
+_CLI_BACKENDS = {
+    "gpt-6-luna": run_codex,
+    "gemini-4-hydrogen-medium": run_agy,
+}
+
+
+def _format_cli_prompt(
+    system_message: str | None,
+    user_message: str | None,
+    func_spec: FunctionSpec | None = None,
+) -> str:
+    sections = ["Use only the supplied prompt; do not inspect files or call tools."]
+    if system_message:
+        sections.append(f"SYSTEM:\n{system_message}")
+    if user_message:
+        sections.append(f"USER:\n{user_message}")
+    if func_spec:
+        sections.append(f"Return a JSON object for {func_spec.name}: {func_spec.description}")
+    return "\n\n".join(sections)
 
 
 def _provider(model: str) -> str:
@@ -61,18 +82,20 @@ def query(
     if func_spec:
         logger.info(f"function spec: {func_spec.to_dict()}", extra={"verbose": True})
 
-    if model == "gpt-6-luna":
-        sections = ["Use only the supplied prompt; do not inspect files or call tools."]
-        if system_message:
-            sections.append(f"SYSTEM:\n{system_message}")
-        if user_message:
-            sections.append(f"USER:\n{user_message}")
-        if func_spec:
-            sections.append(f"Return a JSON object for {func_spec.name}: {func_spec.description}")
-        result = run_codex(
-            "\n\n".join(sections),
+    if model in _CLI_BACKENDS:
+        prompt_text = _format_cli_prompt(system_message, user_message, func_spec)
+        result = _CLI_BACKENDS[model](
+            prompt_text,
             schema=func_spec.json_schema if func_spec else None,
             cwd=cfg.workspace_dir,
+        )
+        logger.info(
+            "LLM_TIMING kind=query model=%s elapsed_seconds=%.3f input_tokens=%d output_tokens=%d input_chars=%d",
+            model,
+            float(getattr(result, "duration_seconds", 0.0)),
+            int(getattr(result, "input_tokens", 0)),
+            int(getattr(result, "output_tokens", 0)),
+            len(system_message or "") + len(user_message or ""),
         )
         return result.data if func_spec else result.text
 
@@ -119,14 +142,28 @@ def generate(
 ):
     """Streaming text generation. Dispatches to Gemini or OpenAI-compatible backend by cfg.agent.code.model."""
     model = getattr(cfg.agent.code, "model", "") or ""
-    if model == "gpt-6-luna":
+    if model in _CLI_BACKENDS:
         messages = _openai._prompt_to_messages(prompt, model=model)
-        codex_prompt = (
+        body = (
             messages[0]["content"]
             if len(messages) == 1 and messages[0]["role"] == "user"
             else "\n\n".join(f"{message['role'].upper()}:\n{message['content']}" for message in messages)
         )
-        return run_codex(codex_prompt, schema=json_schema, cwd=cfg.workspace_dir).text
+        cli_prompt = (
+            f"Use only the supplied prompt; do not inspect files or call tools.\n\n{body}"
+            if model == "gemini-4-hydrogen-medium"
+            else body
+        )
+        result = _CLI_BACKENDS[model](cli_prompt, schema=json_schema, cwd=cfg.workspace_dir)
+        logger.info(
+            "LLM_TIMING kind=generate model=%s elapsed_seconds=%.3f input_tokens=%d output_tokens=%d input_chars=%d",
+            model,
+            float(getattr(result, "duration_seconds", 0.0)),
+            int(getattr(result, "input_tokens", 0)),
+            int(getattr(result, "output_tokens", 0)),
+            len(cli_prompt),
+        )
+        return result.text
     if _provider(model) == "openai":
         return _openai.generate(
             prompt=prompt,

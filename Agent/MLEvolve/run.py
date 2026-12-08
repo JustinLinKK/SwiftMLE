@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COM
 from engine.agent_search import AgentSearch as Agent
 from engine.executor import Interpreter
 from localml_scheduler.adapters.codex_cli import CodexInvocationError
-from localml_scheduler.experiment_progress import NoProgressGuard
+from localml_scheduler.experiment_progress import NoProgressGuard, TimeLimitDrainGuard
 from llm.openai import LLMRetryExhausted
 from engine.search_node import Journal
 from omegaconf import OmegaConf
@@ -134,152 +134,174 @@ def run():
 
     # Start the execution pool before generating drafts. Otherwise the GPU stays
     # idle until every initial draft has finished its (potentially slow) LLM review.
+    drain_guard = TimeLimitDrainGuard.from_agent(agent, cfg)
     executor = ThreadPoolExecutor(max_workers=max_workers)
     futures = set()
     initial_journal_nodes = len(journal.nodes)
     pending_draft_nodes = []
-    if initial_draft_count > 0 and total_steps > 0:
-        logger.info(f"📝 Phase 1: Draft generation (code only, {initial_draft_count} drafts)")
+    with drain_guard:
+        if initial_draft_count > 0 and total_steps > 0 and not drain_guard.should_stop():
+            logger.info(f"📝 Phase 1: Draft generation (code only, {initial_draft_count} drafts)")
 
-        def step_task_generate_only():
-            logger.info(f"[step_task_generate_only] Generating draft from virtual root")
-            return agent.step(
-                exec_callback=exec_callback, node=None,
-                execute_immediately=False, force_root=True,
-            )
+            def step_task_generate_only():
+                logger.info(f"[step_task_generate_only] Generating draft from virtual root")
+                return agent.step(
+                    exec_callback=exec_callback, node=None,
+                    execute_immediately=False, force_root=True,
+                )
 
-        draft_count = min(initial_draft_count, total_steps)
+            draft_count = min(initial_draft_count, total_steps)
 
-        def submit_draft_execution(draft_idx, cur_node):
-            pending_draft_nodes.append(cur_node)
-            logger.info(f"✅ Draft {draft_idx + 1} code generated: node.id={cur_node.id}, added to virtual_root.children")
-            futures.add(executor.submit(execute_draft_node, cur_node))
-            logger.info(f"📤 Submitted draft execution during generation: {cur_node.id}")
+            def submit_draft_execution(draft_idx, cur_node):
+                if drain_guard.should_stop():
+                    logger.info(f"⏱️  Time limit reached before executing draft {draft_idx + 1}; skipping start")
+                    return
+                pending_draft_nodes.append(cur_node)
+                logger.info(f"✅ Draft {draft_idx + 1} code generated: node.id={cur_node.id}, added to virtual_root.children")
+                futures.add(executor.submit(execute_draft_node, cur_node))
+                logger.info(f"📤 Submitted draft execution during generation: {cur_node.id}")
 
-        if parallel_initial_drafts:
-            # Keep the execution pool distinct: an LLM request must never hold
-            # a slot needed by an already generated candidate's GPU execution.
-            with ThreadPoolExecutor(max_workers=min(max_workers, draft_count)) as generation_pool:
-                generation_futures = {
-                    generation_pool.submit(step_task_generate_only): draft_idx
-                    for draft_idx in range(draft_count)
-                }
-                for generation_future in as_completed(generation_futures):
-                    draft_idx = generation_futures[generation_future]
+            if parallel_initial_drafts:
+                # Keep the execution pool distinct: an LLM request must never hold
+                # a slot needed by an already generated candidate's GPU execution.
+                with ThreadPoolExecutor(max_workers=min(max_workers, draft_count)) as generation_pool:
+                    generation_futures = {
+                        generation_pool.submit(step_task_generate_only): draft_idx
+                        for draft_idx in range(draft_count)
+                    }
+                    for generation_future in as_completed(generation_futures):
+                        draft_idx = generation_futures[generation_future]
+                        try:
+                            submit_draft_execution(draft_idx, generation_future.result())
+                        except Exception as e:
+                            logger.exception(f"❌ Exception during draft {draft_idx + 1} generation: {e}")
+                            if isinstance(e, (LLMRetryExhausted, CodexInvocationError)):
+                                interpreter.terminate_all_subprocesses()
+                                executor.shutdown(wait=False, cancel_futures=True)
+                                raise
+            else:
+                for draft_idx in range(draft_count):
+                    if drain_guard.should_stop():
+                        logger.info("⏱️  Time limit reached during draft generation; stopping new drafts")
+                        break
                     try:
-                        submit_draft_execution(draft_idx, generation_future.result())
+                        logger.info(f"🔨 Generating draft {draft_idx + 1}/{draft_count} (code only)")
+                        cur_node = step_task_generate_only()
+                        submit_draft_execution(draft_idx, cur_node)
                     except Exception as e:
                         logger.exception(f"❌ Exception during draft {draft_idx + 1} generation: {e}")
                         if isinstance(e, (LLMRetryExhausted, CodexInvocationError)):
                             interpreter.terminate_all_subprocesses()
                             executor.shutdown(wait=False, cancel_futures=True)
                             raise
-        else:
-            for draft_idx in range(draft_count):
-                try:
-                    logger.info(f"🔨 Generating draft {draft_idx + 1}/{draft_count} (code only)")
-                    cur_node = step_task_generate_only()
-                    submit_draft_execution(draft_idx, cur_node)
-                except Exception as e:
-                    logger.exception(f"❌ Exception during draft {draft_idx + 1} generation: {e}")
-                    if isinstance(e, (LLMRetryExhausted, CodexInvocationError)):
+                    except BaseException:
                         interpreter.terminate_all_subprocesses()
                         executor.shutdown(wait=False, cancel_futures=True)
                         raise
-                except BaseException:
-                    interpreter.terminate_all_subprocesses()
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    raise
 
-        logger.info(f"✅ Phase 1 complete: {len(pending_draft_nodes)} draft codes generated")
+            logger.info(f"✅ Phase 1 complete: {len(pending_draft_nodes)} draft codes generated")
 
-    if pending_draft_nodes or completed < total_steps:
-        logger.info(f"🚀 Phase 2: Pipelined parallel execution")
-        logger.info(f"   - Submitted draft executions: {len(pending_draft_nodes)}")
-        logger.info(f"   - Remaining steps: {total_steps - completed}")
+        if pending_draft_nodes or (completed < total_steps and not drain_guard.should_stop()) or futures:
+            logger.info(f"🚀 Phase 2: Pipelined parallel execution")
+            logger.info(f"   - Submitted draft executions: {len(pending_draft_nodes)}")
+            logger.info(f"   - Remaining steps: {total_steps - completed}")
 
-        no_progress = NoProgressGuard(
-            journal_nodes=initial_journal_nodes,
-            max_empty_completions=max(6, 2 * max_workers),
-        )
-        interrupted = False
-        try:
-            initial_step_tasks = min(max_workers, total_steps - completed) - len(futures)
-            if initial_step_tasks > 0:
-                for _ in range(initial_step_tasks):
-                    futures.add(executor.submit(step_task))
-                    logger.info(f"📤 Submitted initial step_task to fill thread pool")
+            no_progress = NoProgressGuard(
+                journal_nodes=initial_journal_nodes,
+                max_empty_completions=max(6, 2 * max_workers),
+            )
+            interrupted = False
+            try:
+                initial_step_tasks = min(max_workers, total_steps - completed) - len(futures)
+                if initial_step_tasks > 0 and not drain_guard.should_stop():
+                    for _ in range(initial_step_tasks):
+                        if drain_guard.should_stop():
+                            break
+                        futures.add(executor.submit(step_task))
+                        logger.info(f"📤 Submitted initial step_task to fill thread pool")
 
-            while completed < total_steps:
-                if not futures:
-                    if no_progress.stalled:
+                while (completed < total_steps and not drain_guard.should_stop()) or futures:
+                    if not futures:
+                        if drain_guard.should_stop():
+                            break
+                        if no_progress.stalled:
+                            raise RuntimeError(
+                                f"Search produced no new journal node after "
+                                f"{no_progress.empty_completions} completed tasks; "
+                                f"only {completed}/{total_steps} candidates executed"
+                            )
                         raise RuntimeError(
-                            f"Search produced no new journal node after "
-                            f"{no_progress.empty_completions} completed tasks; "
-                            f"only {completed}/{total_steps} candidates executed"
+                            f"Only {completed}/{total_steps} candidates executed; "
+                            "the search has no remaining work"
                         )
-                    raise RuntimeError(
-                        f"Only {completed}/{total_steps} candidates executed; "
-                        "the search has no remaining work"
+                    done, _ = wait(futures, return_when=FIRST_COMPLETED, timeout=1.0)
+
+                    if not done:
+                        continue  # timeout, no completed futures, retry (allows SIGINT/deadline handling)
+
+                    for fut in done:
+                        futures.remove(fut)
+                        try:
+                            cur_node = fut.result()
+                            if cur_node:
+                                logger.info(f"✅ Task completed: node_id={cur_node.id}, step={cur_node.step}, is_buggy={cur_node.is_buggy}, metric={cur_node.metric.value if cur_node.metric else 'N/A'}")
+                            else:
+                                logger.warning(f"⚠️  Task returned None (execution failed)")
+                        except Exception as e:
+                            logger.exception(f"❌ Exception during task execution: {e}")
+                            if isinstance(e, (LLMRetryExhausted, CodexInvocationError, TypeError)):
+                                raise
+                            cur_node = None
+
+                        with lock:
+                            save_run(cfg, journal)
+                            progress = non_draft_candidate_progress(journal)
+                            completed = progress.executed
+                            logger.info(
+                                "Candidate progress: %s/%s executed, %s preflight rejected",
+                                completed, total_steps, progress.preflight_rejected,
+                            )
+                            can_refill = no_progress.observe(journal_nodes=len(journal.nodes))
+                            if completed == total_steps:
+                                logger.info(journal_to_string_tree(journal))
+
+                        if (
+                            can_refill
+                            and not drain_guard.should_stop()
+                            and progress.should_submit(total_steps, len(futures))
+                        ):
+                            futures.add(executor.submit(step_task, cur_node))
+                            logger.info(f"📤 Submitted next task based on node {cur_node.id if cur_node else 'None'}")
+                        elif not can_refill:
+                            logger.error(
+                                "Search made no journal progress in %s completed tasks; "
+                                "not refilling the worker pool",
+                                no_progress.empty_completions,
+                            )
+                        logger.info(f"📊 Progress: {completed}/{total_steps} steps completed, {len(futures)} tasks running")
+                if drain_guard.should_stop() and completed < total_steps:
+                    logger.info(
+                        "⏱️  Time limit reached; finished active training cleanly (%s/%s executed)",
+                        completed, total_steps,
                     )
-                done, _ = wait(futures, return_when=FIRST_COMPLETED, timeout=1.0)
-
-                if not done:
-                    continue  # timeout, no completed futures, retry (allows SIGINT handling)
-
-                for fut in done:
-                    futures.remove(fut)
-                    try:
-                        cur_node = fut.result()
-                        if cur_node:
-                            logger.info(f"✅ Task completed: node_id={cur_node.id}, step={cur_node.step}, is_buggy={cur_node.is_buggy}, metric={cur_node.metric.value if cur_node.metric else 'N/A'}")
-                        else:
-                            logger.warning(f"⚠️  Task returned None (execution failed)")
-                    except Exception as e:
-                        logger.exception(f"❌ Exception during task execution: {e}")
-                        if isinstance(e, (LLMRetryExhausted, CodexInvocationError, TypeError)):
-                            raise
-                        cur_node = None
-
-                    with lock:
-                        save_run(cfg, journal)
-                        progress = non_draft_candidate_progress(journal)
-                        completed = progress.executed
-                        logger.info(
-                            "Candidate progress: %s/%s executed, %s preflight rejected",
-                            completed, total_steps, progress.preflight_rejected,
-                        )
-                        can_refill = no_progress.observe(journal_nodes=len(journal.nodes))
-                        if completed == total_steps:
-                            logger.info(journal_to_string_tree(journal))
-
-                    if can_refill and progress.should_submit(total_steps, len(futures)):
-                        futures.add(executor.submit(step_task, cur_node))
-                        logger.info(f"📤 Submitted next task based on node {cur_node.id if cur_node else 'None'}")
-                    elif not can_refill:
-                        logger.error(
-                            "Search made no journal progress in %s completed tasks; "
-                            "not refilling the worker pool",
-                            no_progress.empty_completions,
-                        )
-                    logger.info(f"📊 Progress: {completed}/{total_steps} steps completed, {len(futures)} tasks running")
-        except KeyboardInterrupt:
-            interrupted = True
-            logger.info("KeyboardInterrupt received, terminating subprocesses and shutting down...")
-            interpreter.terminate_all_subprocesses()
-            executor.shutdown(wait=False, cancel_futures=True) if sys.version_info >= (3, 9) else executor.shutdown(wait=False)
-            raise
-        except Exception:
-            interrupted = True
-            interpreter.terminate_all_subprocesses()
-            executor.shutdown(wait=False, cancel_futures=True)
-            raise
-        finally:
-            if not interrupted:
-                executor.shutdown(wait=True)
-    else:
-        logger.info(f"✅ All steps completed in Phase 1 (total_steps={total_steps} <= initial_draft_count={initial_draft_count})")
-        executor.shutdown(wait=True)
+                    logger.info(journal_to_string_tree(journal))
+            except KeyboardInterrupt:
+                interrupted = True
+                logger.info("KeyboardInterrupt received, terminating subprocesses and shutting down...")
+                interpreter.terminate_all_subprocesses()
+                executor.shutdown(wait=False, cancel_futures=True) if sys.version_info >= (3, 9) else executor.shutdown(wait=False)
+                raise
+            except Exception:
+                interrupted = True
+                interpreter.terminate_all_subprocesses()
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise
+            finally:
+                if not interrupted:
+                    executor.shutdown(wait=True)
+        else:
+            logger.info(f"✅ All steps completed in Phase 1 (total_steps={total_steps} <= initial_draft_count={initial_draft_count})")
+            executor.shutdown(wait=True)
 
     interpreter.cleanup_session(-1)
 

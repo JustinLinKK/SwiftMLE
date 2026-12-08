@@ -39,13 +39,14 @@ mkdir -p ${AGENT_DIR}/logs
 # use the mirror if needed
 # export HF_ENDPOINT=https://hf-mirror.com
 
-CUDA_VISIBLE_DEVICES=$MEMORY_INDEX taskset -c ${start_cpu}-${end_cpu} timeout $TIME_LIMIT_SECS python main_mcts.py \
+CUDA_VISIBLE_DEVICES=$MEMORY_INDEX taskset -c ${start_cpu}-${end_cpu} timeout --signal=TERM $TIME_LIMIT_SECS python main_mcts.py \
   dataset_dir="${dataset_dir}" \
   data_dir="${dataset_dir}/${EXP_ID}/prepared/public" \
   desc_file="./dataset/full_instructions/${EXP_ID}/full_instructions.txt" \
   exp_name="${EXP_ID}_mcts_comp_validcheck_[cpu-${start_cpu}-${end_cpu}]" \
   start_cpu_id="${start_cpu}" \
   cpu_number="${CPUS_PER_TASK}" \
+  agent.time_limit="${TIME_LIMIT_SECS}" \
   agent.code.model=$code_model \
   agent.code.temp=$code_temp \
   agent.code.base_url=$code_base_url \

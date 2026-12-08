@@ -3,8 +3,14 @@ from . import  backend_openai , backend_qwen
 from .backend_utils import FunctionSpec, OutputType, PromptType, compile_prompt_to_md
 from backend.call import r1_query, gpt_query
 from utils.config_mcts import Config
+from localml_scheduler.adapters.agy_cli import run_agy
 from localml_scheduler.adapters.codex_cli import run_codex
 logger = logging.getLogger("ml-master")
+
+_CLI_BACKENDS = {
+    "gpt-6-luna": run_codex,
+    "gemini-4-hydrogen-medium": run_agy,
+}
 
 
 def determine_provider(model: str) -> str:
@@ -65,7 +71,7 @@ def query(
     if func_spec:
         logger.info(f"function spec: {func_spec.to_dict()}", extra={"verbose": True})
 
-    if model == "gpt-6-luna":
+    if model in _CLI_BACKENDS:
         sections = ["Use only the supplied prompt; do not inspect files or call tools."]
         if system_message:
             sections.append(f"SYSTEM:\n{system_message}")
@@ -73,7 +79,7 @@ def query(
             sections.append(f"USER:\n{user_message}")
         if func_spec:
             sections.append(f"Return a JSON object for {func_spec.name}: {func_spec.description}")
-        result = run_codex(
+        result = _CLI_BACKENDS[model](
             "\n\n".join(sections),
             schema=func_spec.json_schema if func_spec else None,
             cwd=cfg.workspace_dir,

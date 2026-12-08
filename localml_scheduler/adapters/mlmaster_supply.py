@@ -12,7 +12,10 @@ from typing import Callable
 
 from utils.llm_caller import EmptyModelResponseError
 
-from localml_scheduler.experiment_progress import CandidateProgress
+from localml_scheduler.experiment_progress import (
+    CandidateProgress,
+    TimeLimitDrainGuard,
+)
 from localml_scheduler.scheduler.candidate_supply import (
     CandidateReceipt,
     CandidateSupplyPipeline,
@@ -163,19 +166,22 @@ def run_decoupled_supply(
             save_run(cfg, agent.journal)
         return bool(evaluated.is_buggy)
 
-    result = CandidateSupplyPipeline(
-        target_executed=target,
-        generation_workers=producers,
-        execution_slots=slots,
-        max_prefetch=slots,
-        select_parent=select_parent,
-        produce=produce,
-        candidate_id=lambda node: str(node.id),
-        execute=execute,
-        finalize=finalize,
-    ).run()
+    drain_guard = TimeLimitDrainGuard.from_agent(agent, cfg)
+    with drain_guard:
+        result = CandidateSupplyPipeline(
+            target_executed=target,
+            generation_workers=producers,
+            execution_slots=slots,
+            max_prefetch=slots,
+            should_stop=drain_guard.should_stop,
+            select_parent=select_parent,
+            produce=produce,
+            candidate_id=lambda node: str(node.id),
+            execute=execute,
+            finalize=finalize,
+        ).run()
     progress = CandidateProgress.from_journal(agent.journal)
-    if progress.executed != target or result.executed != target:
+    if not drain_guard.should_stop() and (progress.executed != target or result.executed != target):
         raise RuntimeError(
             f"Supply/journal execution mismatch: {result.executed}/{progress.executed}/{target}"
         )

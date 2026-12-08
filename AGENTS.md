@@ -1,6 +1,6 @@
 # Rules
 
-- Default models are `Deepseek-V4.1-Flash(Medium)`(Using $DEEPSEEK_API_KEY) and `Gemini-4-Hydrogen(Medium)`
+- Default models are `Deepseek-V4.1-Flash(Medium)`(Using $DEEPSEEK_API_KEY) and `Gemini-4-Hydrogen(Medium)` (through `agy`)
 
 - Default agents are `MLEvolve` and `ML-Master`
 

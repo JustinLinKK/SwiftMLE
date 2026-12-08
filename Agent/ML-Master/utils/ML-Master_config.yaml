@@ -14,8 +14,8 @@ exp_name: petfinder-pawpularity-score_ml-master_50nodes
 exec:
   timeout: 600
   format_tb_ipython: false
-max_parallel_run: 3 # NOTE: For A10
-# max_parallel_run: 5 # NOTE: For A100
+  max_parallel_run: 3 # NOTE: For A10
+  # max_parallel_run: 5 # NOTE: For A100
 agent:
   steps: 50
   time_limit: 43200

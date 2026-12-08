@@ -25,7 +25,7 @@ runner and does not permit unsafe checkpoint-dependent co-location trials.
 
 > Make sure you agree to consents on Kaggle before experiments
 
-- Devices: A100(80GB), A10 (16 CPU cores)
+- Devices: A100-80GB-PCIe-4.0-16x, A10 (16 CPU cores)
 
 - Models: Gemini-4-Neon-High, Deepseek-V4.1-Flash-0813
 

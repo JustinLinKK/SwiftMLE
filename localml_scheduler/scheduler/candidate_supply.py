@@ -50,6 +50,7 @@ class CandidateSupplyPipeline(Generic[ParentT, CandidateT]):
         execution_slots: int,
         max_prefetch: int,
         max_generation_attempts: int | None = None,
+        should_stop: Callable[[], bool] | None = None,
         select_parent: Callable[[], ParentT | None],
         produce: Callable[[ParentT], CandidateT | None],
         candidate_id: Callable[[CandidateT], str],
@@ -80,10 +81,12 @@ class CandidateSupplyPipeline(Generic[ParentT, CandidateT]):
         self.candidate_id = candidate_id
         self.execute = execute
         self.finalize = finalize
+        self.should_stop = should_stop
 
     def run(self) -> SupplyResult:
         executed = rejected = buggy = 0
         attempts_claimed = 0
+        draining = False
         seen_ids: set[str] = set()
         ready: deque[CandidateT] = deque()
         generating: dict[Future[CandidateT | None], ParentT] = {}
@@ -95,13 +98,28 @@ class CandidateSupplyPipeline(Generic[ParentT, CandidateT]):
             ThreadPoolExecutor(max_workers=self.execution_slots) as executors,
             ThreadPoolExecutor(max_workers=self.generation_workers) as reviewers,
         ):
-            while executed < self.target_executed or generating or running or ready or reviewing:
-                while ready and len(running) < self.execution_slots:
+            while True:
+                if not draining and self.should_stop is not None and self.should_stop():
+                    draining = True
+                if draining and ready:
+                    ready.clear()
+
+                if not (
+                    (not draining and executed < self.target_executed)
+                    or generating
+                    or running
+                    or ready
+                    or reviewing
+                ):
+                    break
+
+                while not draining and ready and len(running) < self.execution_slots:
                     candidate = ready.popleft()
                     running[executors.submit(self.execute, candidate)] = candidate
 
                 while (
-                    len(generating) < self.generation_workers
+                    not draining
+                    and len(generating) < self.generation_workers
                     and len(generating) + len(ready) < self.max_prefetch
                     and executed + len(running) + len(ready) + len(generating)
                     < self.target_executed
@@ -114,14 +132,23 @@ class CandidateSupplyPipeline(Generic[ParentT, CandidateT]):
                     generating[producers.submit(self.produce, parent)] = parent
 
                 if not generating and not running and not reviewing:
-                    if ready:
+                    if ready and not draining:
                         continue
+                    if draining:
+                        break
                     raise SupplyExhausted(
                         f"Only {executed}/{self.target_executed} candidates executed "
                         f"after {attempts_claimed} generation attempts"
                     )
 
-                done, _ = wait((*generating, *running, *reviewing), return_when=FIRST_COMPLETED)
+                wait_timeout = 1.0 if self.should_stop is not None else None
+                done, _ = wait(
+                    (*generating, *running, *reviewing),
+                    return_when=FIRST_COMPLETED,
+                    timeout=wait_timeout,
+                )
+                if not done:
+                    continue
                 # An evaluated parent becomes eligible only after its review
                 # completes; a raw GPU terminal does not release descendants.
                 for future in done & reviewing.keys():
@@ -153,6 +180,7 @@ class CandidateSupplyPipeline(Generic[ParentT, CandidateT]):
                     if node_id in seen_ids:
                         raise ValueError(f"duplicate generated candidate ID: {node_id}")
                     seen_ids.add(node_id)
-                    ready.append(candidate)
+                    if not draining and not (self.should_stop is not None and self.should_stop()):
+                        ready.append(candidate)
 
         return SupplyResult(executed, rejected, buggy)

@@ -33,7 +33,10 @@ from rich.status import Status
 from rich.tree import Tree
 from utils.config_mcts import load_task_desc, prep_agent_workspace, save_run, load_cfg
 from plugins import PluginManager
-from localml_scheduler.experiment_progress import CandidateProgress
+from localml_scheduler.experiment_progress import (
+    CandidateProgress,
+    TimeLimitDrainGuard,
+)
 from utils.llm_caller import EmptyModelResponseError
 
 class VerboseFilter(logging.Filter):
@@ -214,21 +217,30 @@ def run():
     
     max_workers = max(cfg.agent.search.parallel_search_num, supply_capacity) if v511_dynamic_width else cfg.agent.search.parallel_search_num
     total_steps = cfg.agent.steps
-    
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(step_task) for _ in range(min(max_workers, total_steps))}
+    drain_guard = TimeLimitDrainGuard.from_agent(agent, cfg)
+
+    with drain_guard, ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = set()
+        for _ in range(min(max_workers, total_steps)):
+            if drain_guard.should_stop():
+                break
+            futures.add(executor.submit(step_task))
         completed = 0
         consecutive_empty_responses = 0
         lock = threading.Lock()
-        while completed < total_steps:
+        while (completed < total_steps and not drain_guard.should_stop()) or futures:
             if not futures:
+                if drain_guard.should_stop():
+                    break
                 raise RuntimeError(
                     f"Only {completed}/{total_steps} candidates executed; "
                     "the search has no remaining work"
                 )
-            
-            done, _ = wait(futures, return_when=FIRST_COMPLETED)
-            
+
+            done, _ = wait(futures, return_when=FIRST_COMPLETED, timeout=1.0)
+            if not done:
+                continue
+
             for fut in done:
                 futures.remove(fut)
                 try:
@@ -253,7 +265,7 @@ def run():
                         consecutive_empty_responses,
                     )
                     progress = CandidateProgress.from_journal(journal)
-                    if progress.should_submit(total_steps, len(futures)):
+                    if not drain_guard.should_stop() and progress.should_submit(total_steps, len(futures)):
                         futures.add(executor.submit(step_task))
                     continue
                 except Exception as e:
@@ -273,8 +285,15 @@ def run():
                     if completed == total_steps:
                         logger.info(journal_to_string_tree(journal))
 
-                if progress.should_submit(total_steps, len(futures)):
+                if not drain_guard.should_stop() and progress.should_submit(total_steps, len(futures)):
                     futures.add(executor.submit(step_task, cur_node))
+
+        if drain_guard.should_stop() and completed < total_steps:
+            logger.info(
+                "Time limit reached; finished active training cleanly (%s/%s executed)",
+                completed, total_steps,
+            )
+            logger.info(journal_to_string_tree(journal))
         
     interpreter.cleanup_session(-1)
     plugins.close()
