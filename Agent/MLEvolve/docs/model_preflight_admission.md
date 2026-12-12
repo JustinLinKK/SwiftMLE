@@ -221,6 +221,10 @@ must block. Never classify all exceptions as candidate failures or all UNKNOWN r
 
 ## Evaluation and reports
 
+The checker's [consolidated recorded evaluation](https://github.com/JustinLinKK/Staged-Training-Validation/blob/main/docs/recorded-node-results.md)
+provides one table and a per-node CSV for 750 unique nodes. Each node appears once with its
+latest recorded result; the report identifies the measured versions and is not a current-release rerun.
+
 Record checker commit/version, selected and attempted node counts, exclusions with evidence,
 per-node diagnostic categories, static/active duration, peak resource reservation and unresolved
 coverage. Count PASS_INCONCLUSIVE and BLOCK_INCONCLUSIVE as unresolved validation, even though
