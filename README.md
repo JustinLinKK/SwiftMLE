@@ -7,6 +7,14 @@ Knowledge Database, extracted from the isolated HWKG branch),
 `nn-model-preflight-checker/`, `localml_scheduler/`, and `PerfSeer-predictor/`
 (a Git submodule pinned to its `main` branch). 
 
+The current checker uses a shared execution contract, reduced CPU workload and speculative
+static admission with four concurrent checks by default. Follow the
+[MLEAgent integration guide](Agent/MLEvolve/docs/model_preflight_admission.md) for generation,
+PASS_INCONCLUSIVE/BLOCK_INCONCLUSIVE handling, background completion and cancellation.
+The canonical `nn-model-preflight-checker` and legacy `Preflight_checker` gitlinks pin the same
+checker revision. Updating them supplies the checker; each agent still needs the lifecycle
+integration described in the guide.
+
 ML-Master plugins are opt-in through `LIGHTNING_PLUGINS`, e.g.
 `LIGHTNING_PLUGINS=preflight,scheduler,predictor,hwkd`. The preflight adapter
 performs static-source and hardware checks only; arbitrary generated scripts

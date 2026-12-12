@@ -1,6 +1,6 @@
 [submodule "nn-model-preflight-checker"]
 	path = nn-model-preflight-checker
-	url = git@github.com:JustinLinKK/nn-model-preflight-checker.git
+	url = https://github.com/JustinLinKK/Staged-Training-Validation.git
 	branch = main
 [submodule "predictor-main"]
 	path = PerfSeer-predictor
@@ -8,7 +8,7 @@
 	branch = main
 [submodule "Preflight_checker"]
 	path = Preflight_checker
-	url = git@github.com:JustinLinKK/nn-model-preflight-checker.git
+	url = https://github.com/JustinLinKK/Staged-Training-Validation.git
 	branch = main
 [submodule "HWKD"]
 	path = HWKD
