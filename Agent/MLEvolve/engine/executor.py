@@ -6,6 +6,7 @@ Python interpreter for executing code snippets via subprocess.
 """
 
 import ctypes
+import hashlib
 import logging
 import json
 import inspect
@@ -184,10 +185,15 @@ class Interpreter:
         self._prepared_a10g_hints: dict[str, tuple[dict | None, str | None]] = {}
         self._peak_calibrator = None
         self.preflight_check = None
+        self._preflight_v3 = None
+        self._preflight_v3_lock = threading.Lock()
         plugins = {item.strip().lower() for item in os.environ.get("LIGHTNING_PLUGINS", "").split(",")}
         self.scheduler_enabled = "scheduler" in plugins
         self.predictor_enabled = "predictor" in plugins
         self.hwkd_enabled = "hwkd" in plugins
+        self.preflight_v3_enabled = (
+            "preflight" in plugins and os.environ.get("LIGHTNING_PREFLIGHT_V3") == "1"
+        )
         if self.scheduler_enabled and os.environ.get("LIGHTNING_CANDIDATE_RUNNER_SOCKET", "").strip():
             project_root = Path(__file__).resolve().parents[3]
             if str(project_root) not in sys.path:
@@ -223,7 +229,7 @@ class Interpreter:
                 pretrained_artifact=CandidatePredictor(self.working_dir).artifact,
                 agent_key="mlevolve",
             )
-        if "preflight" in plugins:
+        if "preflight" in plugins and not self.preflight_v3_enabled:
             project_root = Path(__file__).resolve().parents[3]
             if str(project_root) not in sys.path:
                 sys.path.insert(0, str(project_root))
@@ -243,6 +249,8 @@ class Interpreter:
                     "execution_timeout_seconds argument; verify the deployed checker version"
                 ) from exc
             self.preflight_check = check_source
+        elif self.preflight_v3_enabled:
+            self._ensure_preflight_v3()
 
     def _candidate_queue_wait_seconds(self) -> float:
         """Cover every outstanding search task when GPU admission is serial."""
@@ -342,6 +350,73 @@ class Interpreter:
         if process_id < 0 and self._scheduler_service is not None:
             self._scheduler_service.stop()
             self._scheduler_service = None
+        if process_id < 0 and self._preflight_v3 is not None:
+            self._preflight_v3.close()
+            self._preflight_v3 = None
+
+    def _ensure_preflight_v3(self):
+        with self._preflight_v3_lock:
+            if self._preflight_v3 is not None:
+                return self._preflight_v3
+            from engine.preflight_v3 import PreflightV3Coordinator
+
+            max_workers = int(os.environ.get("LIGHTNING_PREFLIGHT_MAX_WORKERS", "4"))
+            cpu_timeout = int(os.environ.get("LIGHTNING_PREFLIGHT_CPU_TIMEOUT_SECONDS", "300"))
+            reduced = os.environ.get("LIGHTNING_PREFLIGHT_REDUCED_WORKLOAD", "1") != "0"
+            self._preflight_v3 = PreflightV3Coordinator(
+                max_workers=max_workers,
+                cpu_timeout_seconds=cpu_timeout,
+                reduced_workload=reduced,
+            )
+            return self._preflight_v3
+
+    def _submit_v3_preflight(self, code: str, node_id, source_path: Path, run_wd: Path):
+        data_dir = Path(str(getattr(self.cfg, "data_dir", "") or run_wd / "input"))
+        task_name = _task_key_from_data_dir(getattr(self.cfg, "data_dir", "")) or str(
+            getattr(self.cfg, "exp_id", "mlevolve_task")
+        )
+        coord = self._ensure_preflight_v3()
+        return coord.submit_candidate(
+            node_id=str(node_id),
+            source_path=source_path,
+            code=code,
+            task_name=task_name,
+            data_dir=data_dir,
+            run_wd=run_wd,
+            target_gpu_name=os.environ.get("LIGHTNING_TARGET_GPU_NAME") or None,
+        )
+
+    @staticmethod
+    def _write_v3_decision(
+        *,
+        run_wd: Path,
+        node_id,
+        decision: dict,
+        execution_status: str,
+        scheduler_job_id: str | None = None,
+        cancel_requested: bool = False,
+        late_rejection_raced_with_gpu: bool = False,
+    ) -> Path:
+        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(node_id))
+        decision_path = run_wd / "preflight" / safe_id / "decision_v3.json"
+        decision_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "checker_status": decision.get("checker_status"),
+            "admission_allowed": bool(decision.get("admission_allowed")),
+            "provisional": bool(decision.get("provisional")),
+            "validated": bool(decision.get("validated")),
+            "execution_status": execution_status,
+            "request_id": decision.get("request_id"),
+            "candidate_hash": decision.get("candidate_hash"),
+            "manifest_hash": decision.get("manifest_hash"),
+            "scheduler_job_id": scheduler_job_id,
+            "cancel_requested": cancel_requested,
+            "late_rejection_raced_with_gpu": late_rejection_raced_with_gpu,
+            "diagnostics": decision.get("diagnostics") or [],
+            "report": decision.get("report"),
+        }
+        decision_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return decision_path
 
     def _ensure_scheduler_client(self):
         with self._scheduler_lock:
@@ -356,21 +431,43 @@ class Interpreter:
             if str(project_root) not in sys.path:
                 sys.path.insert(0, str(project_root))
             from localml_scheduler.client import SchedulerClient
-            from localml_scheduler.config import SchedulerConfig, normalize_scheduler_decision_mode
+            from localml_scheduler.config import (
+                PredictionSettings,
+                SchedulerConfig,
+                normalize_scheduler_decision_mode,
+            )
 
             settings = SchedulerConfig(runtime_root=self.working_dir / "scheduler_runtime")
             settings.hardware_knowledge_graph.enabled = self.hwkd_enabled
             settings.hardware_feature_db.enabled = self.hwkd_enabled
+            student_release = os.environ.get("LIGHTNING_STUDENT_RELEASE_PATH", "").strip()
+            student_model = os.environ.get("LIGHTNING_STUDENT_MODEL_PATH", "").strip()
+            if (
+                student_release
+                and student_model
+                and os.environ.get("LIGHTNING_V511_PAIRED_TRAINING_EVIDENCE") != "1"
+            ):
+                settings.prediction = PredictionSettings(
+                    mode="ml_predictor",
+                    student_release_path=student_release,
+                    student_model_path=student_model,
+                    cpu_threads=1,
+                )
             settings.gpu_scheduler.device_index = int(
                 os.environ.get("LIGHTNING_SCHEDULER_GPU", "0")
             )
             settings.gpu_scheduler.parallel_job_cap = self.max_parallel_run
             decision_mode = os.environ.get("LIGHTNING_SCHEDULER_DECISION_MODE", "").strip()
+            campaign_id = os.environ.get("LIGHTNING_V511_CAMPAIGN_ID", "").strip()
             if decision_mode:
                 settings.gpu_scheduler.scheduler_decision_mode = normalize_scheduler_decision_mode(
                     decision_mode
                 )
-            campaign_id = os.environ.get("LIGHTNING_V511_CAMPAIGN_ID", "").strip()
+            elif self.max_parallel_run > 1:
+                settings.gpu_scheduler.scheduler_decision_mode = "adaptive_fifo_v511"
+                if not campaign_id:
+                    raw_campaign = str(getattr(self.cfg, "exp_name", "") or "mlevolve-campaign")
+                    campaign_id = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_campaign).replace("..", "-").strip("-") or "mlevolve-campaign"
             if settings.gpu_scheduler.scheduler_decision_mode == "adaptive_fifo_v511":
                 settings.gpu_scheduler.v511_campaign_id = campaign_id
                 if os.environ.get("LIGHTNING_V511_PAIRED_TRAINING_EVIDENCE") == "1":
@@ -380,6 +477,14 @@ class Interpreter:
                         configure_v511_released_predictor,
                     )
                     configure_v511_released_predictor(settings, project_root)
+                elif (
+                    not os.environ.get("LIGHTNING_V511_OPAQUE_GPU_MIB", "").strip()
+                    and not os.environ.get("LIGHTNING_V511_OPAQUE_HOST_MIB", "").strip()
+                ):
+                    target_gpu_hint = os.environ.get("LIGHTNING_TARGET_GPU_NAME", "").upper()
+                    default_gpu_mib = "10000" if ("A100" in target_gpu_hint or "H100" in target_gpu_hint or "B200" in target_gpu_hint) else "6000"
+                    os.environ.setdefault("LIGHTNING_V511_OPAQUE_GPU_MIB", default_gpu_mib)
+                    os.environ.setdefault("LIGHTNING_V511_OPAQUE_HOST_MIB", "8192")
                 from localml_scheduler.scheduler.hardware_concurrency import LEGACY_CEILING
                 # The shared agent setting is a physical ceiling. The
                 # controller owns N within its A10G range.
@@ -392,6 +497,8 @@ class Interpreter:
                 if packing_backend not in {"cuda_process", "mps_process"}:
                     raise ValueError("unsupported scheduler packing backend")
                 settings.gpu_scheduler.packing_backend = packing_backend
+            elif settings.gpu_scheduler.scheduler_decision_mode == "adaptive_fifo_v511":
+                settings.gpu_scheduler.packing_backend = "cuda_process"
             if settings.gpu_scheduler.scheduler_decision_mode == "adaptive_fifo_v511":
                 settings.gpu_scheduler.__post_init__()
             client = SchedulerClient(settings)
@@ -407,12 +514,53 @@ class Interpreter:
             self._scheduler_client = client
             return client
 
+    def _scheduler_service_is_alive(self, client) -> bool:
+        """Check heartbeat liveness, falling back to live in-process thread state."""
+        if client.scheduler_service_active():
+            return True
+        service = self._scheduler_service
+        if service is None:
+            return False
+        thread = getattr(service, "_thread", None)
+        stop_event = getattr(service, "_stop_event", None)
+        return bool(
+            thread is not None
+            and thread.is_alive()
+            and (stop_event is None or not stop_event.is_set())
+        )
+
     def begin_speculation(self, code: str, id):
         """Start immutable task-specific CPU validation before language-model review.
 
         No scheduler job is submitted here. A revised review result must discard
         this attempt; the execution path will check the revised code afresh.
         """
+        if self.preflight_v3_enabled:
+            run_wd = self.working_dir
+            safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(id))
+            source_dir = run_wd / "scheduler_sources" / safe_id / "pre_review"
+            source_dir.mkdir(parents=True, exist_ok=True)
+            if os.environ.get("LIGHTNING_CANDIDATE_RUNNER_SOCKET", "").strip():
+                _link_candidate_input(source_dir, run_wd)
+                for _sub in ("submission", "working"):
+                    _sub_dir = source_dir / _sub
+                    _sub_dir.mkdir(exist_ok=True)
+                    _sub_dir.chmod(stat.S_IMODE(_sub_dir.lstat().st_mode) | 0o070)
+            source = source_dir / "runfile.py"
+            transformed = self.isolate_submission_path(code, id)
+            transformed = self.isolate_model_path(transformed, id)
+            source.write_text(transformed, encoding="utf-8")
+            handle = self._submit_v3_preflight(transformed, id, source, run_wd)
+            if not handle.initial_decision.get("admission_allowed"):
+                handle.cancel("initial_rejected")
+                self._write_v3_decision(
+                    run_wd=run_wd,
+                    node_id=id,
+                    decision=handle.initial_decision,
+                    execution_status="not_started",
+                )
+                return False
+            return handle
         if not (
             self.scheduler_enabled and self.preflight_check is not None
             and os.environ.get("LIGHTNING_PREFLIGHT_SPECULATIVE") == "1"
@@ -552,9 +700,11 @@ class Interpreter:
 
     def _run_scheduler_job(self, *, code: str, id, working_dir: str | None,
                            static_report: dict | None = None, review_attempt=None):
-        from localml_scheduler.adapters.mlevolve import (
-            build_mlevolve_job,
-            uw_opaque_risk_reservation_metadata,
+        import localml_scheduler.adapters.mlevolve as _mlevolve_adapter
+
+        build_mlevolve_job = _mlevolve_adapter.build_mlevolve_job
+        uw_opaque_risk_reservation_metadata = getattr(
+            _mlevolve_adapter, "uw_opaque_risk_reservation_metadata", lambda *_a, **_kw: {}
         )
         from localml_scheduler.adapters.perfseer_candidate import (
             extract_timm_backbones,
@@ -612,7 +762,9 @@ class Interpreter:
             and bool(os.environ.get("LIGHTNING_PREFLIGHT_STAGED_IMAGE", "").strip())
         )
         per_node_source = (
-            staged_enabled or os.environ.get("LIGHTNING_CANDIDATE_NODE_DIRECTORY") == "1"
+            staged_enabled
+            or self.preflight_v3_enabled
+            or os.environ.get("LIGHTNING_CANDIDATE_NODE_DIRECTORY") == "1"
         )
         if per_node_source:
             source_dir = source_dir / safe_id
@@ -625,21 +777,60 @@ class Interpreter:
             source_stat = source_dir.lstat()
             if (not stat.S_ISDIR(source_stat.st_mode)
                     or source_stat.st_uid != os.geteuid()
-                    or source_stat.st_gid != 1000):
+                    or source_stat.st_gid not in {1000, os.getegid()}):
                 raise RuntimeError("candidate source directory has an unsafe owner or type")
             source_dir.chmod(stat.S_IMODE(source_stat.st_mode) | 0o070)
             _link_candidate_input(source_dir, run_wd)
+            for _sub in ("submission", "working"):
+                _sub_dir = source_dir / _sub
+                _sub_dir.mkdir(exist_ok=True)
+                _sub_dir.chmod(stat.S_IMODE(_sub_dir.lstat().st_mode) | 0o070)
         source = source_dir / ("runfile.py" if per_node_source else f"runfile_{safe_id}.py")
         result_path = result_dir / f"result_{safe_id}.json"
         code = self.isolate_submission_path(code, id)
         transformed = self.isolate_model_path(code, id)
+        transformed_sha = hashlib.sha256(transformed.encode("utf-8")).hexdigest()
+        v3_handle = None
         if review_attempt is not None and source.is_file() and source.read_text(encoding="utf-8") == transformed:
-            pass  # Preserve the immutable source that the parallel CPU worker hashed.
+            if self.preflight_v3_enabled and getattr(review_attempt, "source_sha256", None) != transformed_sha:
+                review_attempt.discard()
+                review_attempt = None
+            elif self.preflight_v3_enabled:
+                v3_handle = review_attempt
         else:
             if review_attempt is not None:
                 review_attempt.discard()
                 review_attempt = None
             source.write_text(transformed, encoding="utf-8")
+        if self.preflight_v3_enabled:
+            if v3_handle is None:
+                v3_handle = self._submit_v3_preflight(transformed, id, source, run_wd)
+            v3_cur = v3_handle.poll()
+            if not v3_cur.get("admission_allowed"):
+                v3_handle.cancel("initial_rejected")
+                decision_path = self._write_v3_decision(
+                    run_wd=run_wd,
+                    node_id=id,
+                    decision=v3_cur,
+                    execution_status="not_started",
+                )
+                return ExecutionResult(
+                    term_out=[
+                        f"Preflight v3 rejected candidate ({v3_cur.get('checker_status')}): {decision_path}",
+                        *(item.get("message", "") for item in (v3_cur.get("diagnostics") or [])),
+                    ],
+                    exec_time=0.0,
+                    exc_type="PreflightRejected",
+                    exc_info={
+                        "checker_status": v3_cur.get("checker_status"),
+                        "admission_allowed": False,
+                        "provisional": False,
+                        "execution_status": "not_started",
+                        "scheduler_started": False,
+                        "report_path": str(decision_path),
+                    },
+                    exc_stack=[],
+                )
         staged_manifest = None
         if staged_enabled and self.preflight_check is not None:
             code = source.read_text(encoding="utf-8")
@@ -780,13 +971,14 @@ class Interpreter:
                    if os.environ.get("LIGHTNING_CANDIDATE_USER", "").strip() else {}),
             },
             task_type="mlevolve_candidate",
-            packing_eligible=True,
+            packing_eligible=(False if (v3_handle is not None and not v3_handle.requires_gpu) else True),
             max_epochs=(v511_declared_metadata["runtime_planned_epochs"]
                         if v511_declared_metadata else
                         runtime_estimate.training_epochs if runtime_estimate else None),
             resource_requirements=predicted_resources,
             metadata={
                 "node_id": str(id),
+                **({"requires_gpu": False} if (v3_handle is not None and not v3_handle.requires_gpu) else {}),
                 "supports_checkpoint_resume": False,
                 "candidate_wall_timeout_seconds": self.timeout,
                 **(v511_declared_metadata or {}),
@@ -822,6 +1014,127 @@ class Interpreter:
                    if a10g_prediction_error else {}),
             },
         )
+        if v3_handle is not None:
+            submitted = client.submit(job)
+            late_handled = False
+            late_decision = None
+            late_raced_with_gpu = False
+            cancel_requested = False
+            try:
+                while True:
+                    state = client.inspect(submitted.job_id)
+                    if state is None:
+                        raise RuntimeError(f"Scheduler lost MLEvolve job {submitted.job_id}")
+                    if state.status.value in {"COMPLETED", "FAILED", "CANCELLED"}:
+                        break
+                    cur = v3_handle.poll()
+                    if cur.get("terminal") and not cur.get("admission_allowed") and not late_handled:
+                        late_handled = True
+                        late_decision = cur
+                        if state.status.value in {"PENDING", "READY"} and not getattr(state, "started_at", None):
+                            client.cancel(submitted.job_id)
+                            cancel_requested = True
+                        else:
+                            late_raced_with_gpu = True
+                    if not self._scheduler_service_is_alive(client):
+                        raise RuntimeError("Scheduler service stopped while MLEvolve job was queued")
+                    time.sleep(0.5)
+                final_decision = late_decision if late_decision is not None else v3_handle.poll()
+                started = bool(getattr(state, "started_at", None))
+                if state.status.value == "CANCELLED" and not started:
+                    execution_status = "cancelled_before_start"
+                elif state.status.value == "CANCELLED":
+                    execution_status = "cancelled"
+                elif state.status.value == "FAILED":
+                    execution_status = "failed"
+                else:
+                    execution_status = "completed"
+                decision_path = self._write_v3_decision(
+                    run_wd=run_wd,
+                    node_id=id,
+                    decision=final_decision,
+                    execution_status=execution_status,
+                    scheduler_job_id=submitted.job_id,
+                    cancel_requested=cancel_requested,
+                    late_rejection_raced_with_gpu=late_raced_with_gpu,
+                )
+                if execution_status == "cancelled_before_start" and not final_decision.get("admission_allowed"):
+                    return ExecutionResult(
+                        term_out=[
+                            f"Preflight v3 rejected candidate ({final_decision.get('checker_status')}): {decision_path}",
+                            *(item.get("message", "") for item in (final_decision.get("diagnostics") or [])),
+                        ],
+                        exec_time=0.0,
+                        exc_type="PreflightRejected",
+                        exc_info={
+                            "checker_status": final_decision.get("checker_status"),
+                            "admission_allowed": False,
+                            "provisional": False,
+                            "execution_status": "cancelled_before_start",
+                            "scheduler_job_id": submitted.job_id,
+                            "scheduler_started": False,
+                            "report_path": str(decision_path),
+                        },
+                        exc_stack=[],
+                    )
+                if not result_path.exists():
+                    if state.status.value == "FAILED" and started:
+                        return ExecutionResult(
+                            term_out=[f"Scheduler job {submitted.job_id} ended {state.status.value}: {state.status_reason}"],
+                            exec_time=0.0,
+                            exc_type="SchedulerJobFailed",
+                            exc_info={
+                                "scheduler_job_id": submitted.job_id,
+                                "scheduler_started": True,
+                                "status_reason": state.status_reason,
+                            },
+                            exc_stack=[],
+                        )
+                    raise RuntimeError(
+                        f"Scheduler job {submitted.job_id} ended {state.status.value}: {state.status_reason}"
+                    )
+                result = json.loads(result_path.read_text(encoding="utf-8"))
+                if candidate_socket:
+                    _publish_candidate_submission(source.parent, run_wd, safe_id)
+                    if os.environ.get("LIGHTNING_V511_CAMPAIGN_ID"):
+                        try:
+                            from hashlib import sha256
+                            from localml_scheduler.adapters.v511_feedback_receipt import (
+                                feedback_receipt_path, write_feedback_receipt,
+                            )
+
+                            if result.get("v511_source_sha256") != sha256(source.read_bytes()).hexdigest():
+                                raise ValueError("worker result source identity changed")
+                            write_feedback_receipt(
+                                feedback_receipt_path(result_path, safe_id),
+                                job_id=submitted.job_id, source_path=source,
+                                status=state.status.value, finished_at=state.finished_at,
+                                terminal_monotonic_ns=result.get("v511_terminal_monotonic_ns"),
+                            )
+                        except (OSError, ValueError, TypeError, KeyError, ImportError) as error:
+                            logger.warning("v5.1.1 feedback timing abstained: %s", type(error).__name__)
+                base_exc_info = dict(result.get("exc_info") or {})
+                base_exc_info.update({
+                    "checker_status": final_decision.get("checker_status"),
+                    "admission_allowed": bool(final_decision.get("admission_allowed")),
+                    "provisional": bool(final_decision.get("provisional")),
+                    "execution_status": execution_status,
+                    "late_rejection_raced_with_gpu": late_raced_with_gpu,
+                    "scheduler_job_id": submitted.job_id,
+                    "scheduler_started": started,
+                    "report_path": str(decision_path),
+                })
+                return ExecutionResult(
+                    term_out=list(result.get("term_out") or []),
+                    exec_time=float(result.get("exec_time") or 0.0),
+                    exc_type=result.get("exc_type"),
+                    exc_info=base_exc_info,
+                    exc_stack=result.get("exc_stack"),
+                )
+            finally:
+                v3_handle.cancel("execution_finished")
+                if self._preflight_v3 is not None:
+                    self._preflight_v3.release_handle(str(id), v3_handle.source_sha256)
         from Preflight_checker.plugin import submit_with_speculation
 
         submitted, preflight_decision = submit_with_speculation(
@@ -859,7 +1172,7 @@ class Interpreter:
                 raise RuntimeError(f"Scheduler lost MLEvolve job {submitted.job_id}")
             if state.status.value in {"COMPLETED", "FAILED", "CANCELLED"}:
                 break
-            if not client.scheduler_service_active():
+            if not self._scheduler_service_is_alive(client):
                 raise RuntimeError("Scheduler service stopped while MLEvolve job was queued")
             time.sleep(0.5)
         if preflight_decision is not None and preflight_decision["status"] in {"probe_rejected", "staged_rejected"}:
@@ -874,6 +1187,18 @@ class Interpreter:
                 exc_stack=[],
             )
         if not result_path.exists():
+            if state.status.value == "FAILED" and bool(getattr(state, "started_at", None)):
+                return ExecutionResult(
+                    term_out=[f"Scheduler job {submitted.job_id} ended {state.status.value}: {state.status_reason}"],
+                    exec_time=0.0,
+                    exc_type="SchedulerJobFailed",
+                    exc_info={
+                        "scheduler_job_id": submitted.job_id,
+                        "scheduler_started": True,
+                        "status_reason": state.status_reason,
+                    },
+                    exc_stack=[],
+                )
             raise RuntimeError(
                 f"Scheduler job {submitted.job_id} ended {state.status.value}: {state.status_reason}"
             )
@@ -1041,11 +1366,55 @@ class Interpreter:
         if self.scheduler_enabled:
             if cancel_requested is not None or on_started is not None:
                 raise ValueError("direct cancellation callback requires the socket runner")
-            if report is not None:
+            if report is not None or self.preflight_v3_enabled:
                 return self._run_scheduler_job(code=code, id=id, working_dir=working_dir,
                                                static_report=report,
                                                review_attempt=preflight_attempt)
             return self._run_scheduler_job(code=code, id=id, working_dir=working_dir)
+        v3_handle = None
+        if self.preflight_v3_enabled:
+            run_wd = Path(working_dir).resolve() if working_dir is not None else self.working_dir
+            safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(id))
+            transformed = self.isolate_model_path(self.isolate_submission_path(code, id), id)
+            transformed_sha = hashlib.sha256(transformed.encode("utf-8")).hexdigest()
+            if (
+                preflight_attempt is not None
+                and getattr(preflight_attempt, "source_sha256", None) == transformed_sha
+            ):
+                v3_handle = preflight_attempt
+            else:
+                if preflight_attempt is not None:
+                    preflight_attempt.discard()
+                src_dir = run_wd / "scheduler_sources" / safe_id
+                src_dir.mkdir(parents=True, exist_ok=True)
+                src_path = src_dir / "runfile.py"
+                src_path.write_text(transformed, encoding="utf-8")
+                v3_handle = self._submit_v3_preflight(transformed, id, src_path, run_wd)
+            v3_cur = v3_handle.poll()
+            if not v3_cur.get("admission_allowed"):
+                v3_handle.cancel("initial_rejected")
+                decision_path = self._write_v3_decision(
+                    run_wd=run_wd,
+                    node_id=id,
+                    decision=v3_cur,
+                    execution_status="not_started",
+                )
+                return ExecutionResult(
+                    term_out=[
+                        f"Preflight v3 rejected candidate ({v3_cur.get('checker_status')}): {decision_path}",
+                        *(item.get("message", "") for item in (v3_cur.get("diagnostics") or [])),
+                    ],
+                    exec_time=0.0,
+                    exc_type="PreflightRejected",
+                    exc_info={
+                        "checker_status": v3_cur.get("checker_status"),
+                        "admission_allowed": False,
+                        "provisional": False,
+                        "execution_status": "not_started",
+                        "report_path": str(decision_path),
+                    },
+                    exc_stack=[],
+                )
         execution_lock = (
             self._gpu_execution_lock
             if self._serialize_gpu_execution
@@ -1058,8 +1427,34 @@ class Interpreter:
                                               **({"cancel_requested": cancel_requested} if cancel_requested is not None else {}),
                                               **({"on_started": on_started} if on_started is not None else {}))
             except BaseException as error:
+                if v3_handle is not None:
+                    v3_handle.cancel("execution_finished")
+                    if self._preflight_v3 is not None:
+                        self._preflight_v3.release_handle(str(id), v3_handle.source_sha256)
                 self._write_baseline_event("candidate_failed", id, type(error).__name__)
                 raise
+            if v3_handle is not None:
+                v3_handle.cancel("execution_finished")
+                final_decision = v3_handle.poll()
+                if self._preflight_v3 is not None:
+                    self._preflight_v3.release_handle(str(id), v3_handle.source_sha256)
+                run_wd = Path(working_dir).resolve() if working_dir is not None else self.working_dir
+                exec_status = "failed" if result.exc_type else "completed"
+                decision_path = self._write_v3_decision(
+                    run_wd=run_wd,
+                    node_id=id,
+                    decision=final_decision,
+                    execution_status=exec_status,
+                )
+                merged_info = dict(result.exc_info or {})
+                merged_info.update({
+                    "checker_status": final_decision.get("checker_status"),
+                    "admission_allowed": bool(final_decision.get("admission_allowed")),
+                    "provisional": bool(final_decision.get("provisional")),
+                    "execution_status": exec_status,
+                    "report_path": str(decision_path),
+                })
+                result.exc_info = merged_info
             self._write_baseline_event("candidate_finished", id, result.exc_type)
             return result
 

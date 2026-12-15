@@ -912,7 +912,7 @@ class SchedulerSubmissionDefaults:
     estimated_vram_mb: int | None = None
     estimated_avg_vram_mb: int | None = None
     estimated_ram_mb: int | None = None
-    packing_eligible: bool = False
+    packing_eligible: bool = True
     packing_family: str = "mlevolve_script"
     packing_max_slowdown_ratio: float | None = None
     backend_allowlist: list[str] = field(default_factory=list)

@@ -139,22 +139,23 @@ def test_immediate_resume_waits_for_parent_exit_and_can_be_cancelled(tmp_path, m
     settings, store, _, jobs = setup(tmp_path)
     service = SchedulerService(settings, store=store)
     job = jobs[0]
+    supervisor = service._supervisor_for_job(job)
     store.set_job_status(job.job_id, JobStatus.PAUSED, reason="checkpoint saved", hold=True)
-    monkeypatch.setattr(service.supervisor, "has_live_process", lambda job_id: True)
+    monkeypatch.setattr(supervisor, "has_live_process", lambda job_id: True)
     service._handle_resume(job.job_id)
     assert store.get_job(job.job_id).status == JobStatus.PAUSED
     assert store.get_job(job.job_id).metadata["resume_after_worker_exit"]
     service._release_deferred_resumes()
     assert store.get_job(job.job_id).status == JobStatus.PAUSED
-    monkeypatch.setattr(service.supervisor, "has_live_process", lambda job_id: False)
+    monkeypatch.setattr(supervisor, "has_live_process", lambda job_id: False)
     service._release_deferred_resumes()
     assert store.get_job(job.job_id).status == JobStatus.READY
     assert not store.get_job(job.job_id).hold
     store.set_job_status(job.job_id, JobStatus.PAUSED, reason="second pause", hold=True)
-    monkeypatch.setattr(service.supervisor, "has_live_process", lambda job_id: True)
+    monkeypatch.setattr(supervisor, "has_live_process", lambda job_id: True)
     service._handle_resume(job.job_id)
     service._handle_pause(job.job_id)  # A newer manual pause cancels queued resume.
-    monkeypatch.setattr(service.supervisor, "has_live_process", lambda job_id: False)
+    monkeypatch.setattr(supervisor, "has_live_process", lambda job_id: False)
     service._release_deferred_resumes()
     assert store.get_job(job.job_id).status == JobStatus.PAUSED
     assert store.get_job(job.job_id).hold

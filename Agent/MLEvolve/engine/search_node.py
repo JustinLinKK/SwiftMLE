@@ -41,6 +41,10 @@ class SearchNode(DataClassJsonMixin):
     exc_type: str | None = field(default=None, kw_only=True)
     exc_info: dict | None = field(default=None, kw_only=True)
     exc_stack: list[tuple] | None = field(default=None, kw_only=True)
+    preflight_checker_status: str | None = field(default=None, kw_only=True)
+    preflight_admission_allowed: bool | None = field(default=None, kw_only=True)
+    preflight_execution_status: str | None = field(default=None, kw_only=True)
+    preflight_provisional: bool | None = field(default=None, kw_only=True)
 
     # ---- evaluation ----
     analysis: str = field(default=None, kw_only=True)  # type: ignore
@@ -97,6 +101,15 @@ class SearchNode(DataClassJsonMixin):
         self.exc_type = exec_result.exc_type
         self.exc_info = exec_result.exc_info
         self.exc_stack = exec_result.exc_stack
+        if isinstance(exec_result.exc_info, dict):
+            if "checker_status" in exec_result.exc_info:
+                self.preflight_checker_status = exec_result.exc_info.get("checker_status")
+            if "admission_allowed" in exec_result.exc_info:
+                self.preflight_admission_allowed = exec_result.exc_info.get("admission_allowed")
+            if "execution_status" in exec_result.exc_info:
+                self.preflight_execution_status = exec_result.exc_info.get("execution_status")
+            if "provisional" in exec_result.exc_info:
+                self.preflight_provisional = exec_result.exc_info.get("provisional")
 
     @property
     def term_out(self) -> str:

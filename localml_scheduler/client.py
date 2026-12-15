@@ -135,7 +135,7 @@ class SchedulerClient:
             return False
         stale_after = max_staleness_seconds
         if stale_after is None:
-            stale_after = max(5.0, float(self.settings.scheduler_poll_interval_seconds) * 4.0)
+            stale_after = max(30.0, float(self.settings.scheduler_poll_interval_seconds) * 10.0)
         return (now - updated_at).total_seconds() <= float(stale_after)
 
     def _normalize_job_payload(self, payload: dict[str, Any]) -> TrainingJob:
@@ -169,7 +169,8 @@ class SchedulerClient:
             raise ValueError(
                 f"Unsupported runner contract {existing_runner!r}; expected {RUNNER_CONTRACT_SUBPROCESS_V1}"
             )
-        effective_backend = self.settings.gpu_scheduler.packing_backend
+        effective_backend = (self.settings.gpu_scheduler.packing_backend
+                             if job.resource_requirements.requires_gpu else "cpu")
         if job.packing.eligible and not job.packing.backend_allowlist:
             job.packing.backend_allowlist = [effective_backend]
         job.metadata["effective_backend"] = effective_backend

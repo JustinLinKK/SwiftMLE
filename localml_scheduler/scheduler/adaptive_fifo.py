@@ -67,6 +67,7 @@ class AdaptiveFIFOController:
         self._jobs, self._accepted, self._order, self._launched = {}, {}, [], {}
         self._profiles, self._profile_ids = {}, {}
         self._counts, self._explored = {}, set()
+        self._exploration_members = {}
         self._anchor, self._halves, self._identity = None, [], None
         self._last_change = None
         self._last_now = None
@@ -96,7 +97,8 @@ class AdaptiveFIFOController:
                 'accepted': dict(self._accepted), 'launched': dict(self._launched),
                 'accepted_metadata': {j: self._acceptance_metadata(self._jobs[j])
                     if j in self._jobs else deepcopy(self._accepted_metadata[j]) for j in self._order},
-                'explored_counts': sorted(self._explored)}
+                'explored_counts': sorted(self._explored),
+                'exploration_members': {str(k): list(v) for k, v in self._exploration_members.items()}}
 
     @classmethod
     def restore_state(cls, state):
@@ -124,6 +126,17 @@ class AdaptiveFIFOController:
         result._explored = set(state['explored_counts'])
         if any(type(k) is not int or k < 1 for k in result._explored):
             raise ValueError('invalid exploration state')
+        for raw_count, members in state.get('exploration_members', {}).items():
+            count = int(raw_count)
+            if (count not in result._explored or not isinstance(members, list)
+                    or not members or any(j not in result._order for j in members)):
+                raise ValueError('invalid exploration membership')
+            result._exploration_members[count] = tuple(members)
+        # Older checkpoints stored only counts. Bind those latches to the
+        # checkpoint's known GPU cohort so they cannot veto all future work.
+        for count in result._explored - result._exploration_members.keys():
+            if result._order:
+                result._exploration_members[count] = tuple(result._order)
         result._last_change = state['last_change']
         if result._last_change is not None:
             result._last_change = _number(result._last_change)
@@ -225,7 +238,7 @@ class AdaptiveFIFOController:
         halves, self._halves = self._halves, []
         count = len(running)
         factors = [median(h['rates'][j.job_id] / (1000. / profiles[j.job_id]['step_cost']) for j in running) for h in halves]
-        self._counts[count] = {'at': now, 'factors': factors}
+        self._counts[count] = {'at': now, 'factors': factors, 'members': [j.job_id for j in running]}
         if self._pending_exploration == count:
             self._pending_exploration = None
         self._event(now, 'valid_windows', members=[j.job_id for j in running],
@@ -406,7 +419,24 @@ class AdaptiveFIFOController:
                     raise ValueError('request follows member acceptance')
         return sum(max(receipts[j] for j in members) - start for members, start in requests.values()) / len(requests)
 
+    def _reconcile_exploration(self, completed, now):
+        """An attempted count belongs to its workload, not every future job."""
+        for count, members in list(self._exploration_members.items()):
+            finished = sorted(set(members).intersection(completed))
+            if not finished:
+                continue
+            self._explored.discard(count)
+            del self._exploration_members[count]
+            if self._pending_exploration == count:
+                self._pending_exploration = None
+            self._event(now, 'exploration_retired', target=count,
+                        reason='source member completed', completed_members=finished)
+        self._counts = {count: value for count, value in self._counts.items()
+                        if not set(value.get('members', ())).intersection(completed)}
+
     def observe(self, *, now, queued_jobs, running_jobs, profiles, gpu_sample, completed_job_ids):
+        queued_jobs = [j for j in queued_jobs if j.resource_requirements.requires_gpu]
+        running_jobs = [j for j in running_jobs if j.resource_requirements.requires_gpu]
         now = _number(now)
         if self._last_now is not None and now <= self._last_now:
             self._anchor, self._halves, self._identity = None, [], None
@@ -438,12 +468,16 @@ class AdaptiveFIFOController:
         if queued != [j for j in self._order if j in set(queued)]:
             raise ValueError('queued jobs violate durable FIFO order')
         self._queue_order = queued
+        profiles = {j: p for j, p in profiles.items() if j in self._accepted}
+        completed_job_ids = {j: value for j, value in completed_job_ids.items() if j in self._accepted}
+        self._reconcile_exploration(completed_job_ids, now)
         running = [j.job_id for j in running_jobs]
         if not running:
             self._anchor, self._halves, self._identity = None, [], None
             if not queued and set(self._order) <= set(completed_job_ids):
                 self._pending_exploration = None
                 self._explored.clear()
+                self._exploration_members.clear()
                 self._counts.clear()
                 if self.admission_limit != 3:
                     self.admission_limit = 3
@@ -465,6 +499,9 @@ class AdaptiveFIFOController:
                 self._profile_ids[j], self._profiles[j] = identity, deepcopy(p)
             if changed:
                 self._counts.clear()
+                self._explored.clear()
+                self._exploration_members.clear()
+                self._pending_exploration = None
                 self._anchor, self._halves, self._identity = None, [], None
             self._counts = {k: v for k, v in self._counts.items()
                             if 0 <= now - v['at'] <= self.options.evidence_ttl_seconds}
@@ -503,6 +540,7 @@ class AdaptiveFIFOController:
                         and next_completion >= duration + self._costs(self._jobs[head], profiles[head], now)['startup'] + 5):
                     self.admission_limit = target
                     self._explored.add(target)
+                    self._exploration_members[target] = tuple([*running, head])
                     self._pending_exploration = target
                     reason = 'productive_head_exploration_no_latency_guarantee'
             if self.admission_limit != old:

@@ -277,8 +277,12 @@ class AdaptiveFIFO511Controller(AdaptiveFIFOController):
             return dict.fromkeys(members, None)
         if (len(halves) > half and set(members) == set(halves[half]['rates']) and occupancy == len(members)
                 and now - halves[half]['end'] <= self.options.evidence_ttl_seconds):
-            factor = .8 if self._rate_bound == 'lower' else 1.2 if self._rate_bound == 'upper' else 1.
-            return {j: halves[half]['rates'][j] * factor for j in members}
+            # The same observed residents have the same rate in both schedules.
+            # Changing a nonpreemptive admission limit cannot slow this common
+            # prefix. Opposite envelopes here made the first incumbent finish
+            # later under every decrease, so the no-job-later gate always vetoed
+            # it. Changed membership still uses pessimistic history below.
+            return {j: halves[half]['rates'][j] for j in members}
         result = {}
         for j in members:
             if time.perf_counter() >= self._query_deadline:
@@ -430,13 +434,45 @@ class AdaptiveFIFO511Controller(AdaptiveFIFOController):
         self.admission_limit += 1
         self._tried.add(trial)
         self._trace_pending = {'context': trial, 'target': self.admission_limit,
-                               'episode': self.episode, 'at_unix': now + self.wall_offset}
+                               'episode': self.episode, 'at_unix': now + self.wall_offset,
+                               'member_job_ids': [*running, head]}
         self._pending_exploration = self.admission_limit
         return True
 
+    def _reconcile_exploration(self, completed, now):
+        pending = self._trace_pending
+        if pending is None:
+            return
+        finished = sorted(set(pending.get('member_job_ids', ())).intersection(completed))
+        if 'member_job_ids' not in pending and pending.get('at_unix') is not None:
+            # Old checkpoints lack membership. A recorded birth before the
+            # attempt and receipt after it prove an incumbent spanned it.
+            attempted_at = pending['at_unix'] - self.wall_offset
+            finished = sorted(j for j, started in self._launched.items()
+                              if started <= attempted_at and j in completed
+                              and completed[j] >= attempted_at)
+        reduced = pending['target'] > self.admission_limit
+        if not finished and not reduced:
+            return  # Mere absence is never evidence of worker exit.
+        payload = {'at': now, 'kind': 'exploration_retired', 'episode': self.episode,
+                   'pending': deepcopy(pending), 'completed_members': finished,
+                   'reason': 'target reduced' if reduced else 'source member completed'}
+        self._trace_pending = None
+        self._pending_exploration = None
+        self.events.append(payload)
+        self.store.append(payload)
+        # Keep _tried: an inconclusive attempt is not proof of a gain and still
+        # consumes its original context/target and independent-trace budget.
+        self._save_control()
+
     def observe(self, *, now, queued_jobs, running_jobs, profiles, gpu_sample, completed_job_ids):
+        queued_jobs = [j for j in queued_jobs if j.resource_requirements.requires_gpu]
+        running_jobs = [j for j in running_jobs if j.resource_requirements.requires_gpu]
         now = _number(now)
         queued = self._register(now, queued_jobs, running_jobs, profiles)
+        profiles = {j: p for j, p in profiles.items() if j in self._accepted}
+        self._reconcile_exploration(completed_job_ids, now)
+        completed_job_ids = {j: value for j, value in completed_job_ids.items() if j in self._accepted}
         # Registration is cheap and mandatory before on_launch; rate observation
         # and scoring have their own cadence, independent of the safety gate.
         if now - self._last_observation < 1.:

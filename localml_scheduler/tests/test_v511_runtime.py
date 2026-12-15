@@ -151,7 +151,8 @@ def test_fourth_exploration_requires_safe_release_but_not_a_complete_tail(monkey
     assert decisions[-1]['failures']  # no invented future rates
     c.observe(now=13., queued_jobs=[], running_jobs=[], profiles={},
               gpu_sample=SAMPLE, completed_job_ids={j.job_id: 12.5 for j in jobs})
-    assert c.admission_limit == (4 if allowed else 3) and bool(c._trace_pending) == allowed and c.store.rows
+    assert c.admission_limit == (4 if allowed else 3) and c._trace_pending is None and c.store.rows
+    assert len(c._tried) == int(allowed)  # Completion retires debt, not its history/budget.
 
 
 def test_h100_restore_retains_ceiling_after_lowering_the_target():

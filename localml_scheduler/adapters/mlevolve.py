@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from hashlib import sha1
+from dataclasses import replace
 from typing import Any
 import json
 import re
@@ -60,7 +61,7 @@ def build_mlevolve_job(
     resource_requirements: ResourceRequirements | None = None,
     packing_family: str | None = None,
     packing_signature: str | None = None,
-    packing_eligible: bool = False,
+    packing_eligible: bool = True,
     packing_max_slowdown_ratio: float | None = None,
     packing_backend_allowlist: list[str] | None = None,
     runtime_probe: RuntimeProbeSpec | None = None,
@@ -93,6 +94,13 @@ def build_mlevolve_job(
             strategy="epoch_1",
         )
     job_metadata = dict(metadata or {})
+    # MLE's per-script declaration overrides its global GPU submission default.
+    # Unknown declarations retain the explicit resource requirements.
+    if job_metadata.get("requires_gpu") is False:
+        resource_requirements = replace(resource_requirements or ResourceRequirements(), requires_gpu=False)
+    if resource_requirements is not None and not resource_requirements.requires_gpu:
+        packing_eligible = False
+        default_runtime_probe = RuntimeProbeSpec(enabled=False)
     supplied_identity = (
         WorkloadIdentity.from_dict(workload_identity)
         if isinstance(workload_identity, dict)

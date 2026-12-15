@@ -34,9 +34,10 @@ def _run_job(runtime_root: str, job_id: str) -> int:
     mark_job_started(settings, store, event_logger, job_id, backend_name=backend_name)
 
     try:
-        if job.config.runner_target != "localml_scheduler.adapters.mlevolve_runner:run_mlevolve_script_job":
-            configure_trial_memory(context)
-        context.job = run_batch_probe_preflight(context)
+        if job.resource_requirements.requires_gpu:
+            if job.config.runner_target != "localml_scheduler.adapters.mlevolve_runner:run_mlevolve_script_job":
+                configure_trial_memory(context)
+            context.job = run_batch_probe_preflight(context)
         result = resolve_runner(context)(context)
     except PauseRequested:
         logger.info("Job %s paused cleanly at a safe point", job_id)

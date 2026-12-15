@@ -29,6 +29,7 @@ from .colocation_decisions import ColocationDecisionMixin
 from .colocation_evidence import ColocationEvidenceMixin
 from .colocation_trials import ColocationTrialMixin
 from .cold_start import ColdStartTrialMixin
+from .cpu_dispatch import CpuDispatchMixin
 from .dispatching import DispatchMixin
 from .v511_production_bridge import V511ProductionBridge
 from .v511_production_dispatch import V511ProductionDispatchMixin
@@ -55,6 +56,7 @@ from .telemetry import (
 
 
 class SchedulerService(
+    CpuDispatchMixin,
     ColdStartTrialMixin,
     RunTrackingMixin,
     V511ProductionDispatchMixin,
@@ -78,6 +80,7 @@ class SchedulerService(
         store: StateStore | None = None,
         policy: SchedulingPolicy | None = None,
         supervisor: WorkerSupervisor | None = None,
+        cpu_supervisor: WorkerSupervisor | None = None,
         telemetry_sampler: NvidiaSmiTelemetrySampler | None = None,
     ):
         """Wire scheduler infrastructure and restore durable decision state."""
@@ -96,6 +99,8 @@ class SchedulerService(
             enable_priority_aging=settings.enable_priority_aging,
         )
         self.supervisor = supervisor or WorkerSupervisor(settings, store=self.store)
+        self._cpu_supervisor = cpu_supervisor
+        self._cpu_active_runs: dict[str, ActiveRun] = {}
         self.planner = PlacementPlanner(settings, self.store, self.policy)
         self.telemetry_sampler = telemetry_sampler or NvidiaSmiTelemetrySampler(
             settings.gpu_scheduler.device_index
@@ -326,6 +331,8 @@ class SchedulerService(
         if self._thread is not None:
             self._thread.join(timeout=3.0)
         self.supervisor.shutdown()
+        if self._cpu_supervisor is not None:
+            self._cpu_supervisor.shutdown()
         self.cache_server.stop()
         close_telemetry = getattr(self.telemetry_sampler, "close", None)
         if callable(close_telemetry):
@@ -374,10 +381,12 @@ class SchedulerService(
             if self._v511_bridge is None:
                 self._warm_cache()
             self._poll_telemetry()
+            self._write_service_heartbeat("running")
 
             # 3. Reconsider the active placement, then fill available slots.
             self._maybe_preempt()
             self._dispatch_pending_work()
+            self._write_service_heartbeat("running")
             self._stop_event.wait(
                 min(0.05, self.settings.scheduler_poll_interval_seconds)
                 if self._colocation_trial is not None
@@ -435,7 +444,7 @@ class SchedulerService(
         if job is None or job.status.is_terminal:
             return
         self.store.update_job(job_id, metadata_updates={"resume_after_worker_exit": False})
-        if self.supervisor.request_pause(
+        if self._supervisor_for_job(job).request_pause(
             job_id, reason="manual pause requested", hold=True
         ):
             self.store.set_job_status(
@@ -466,7 +475,7 @@ class SchedulerService(
             JobStatus.PENDING,
             JobStatus.READY,
         }:
-            if self.supervisor.has_live_process(job_id):
+            if self._supervisor_for_job(job).has_live_process(job_id):
                 # Child safe points persist PAUSED before the parent runner has
                 # consumed its exit. Keep that acknowledgement visible until
                 # the process exits; READY here would make a pause look failed.
@@ -482,7 +491,7 @@ class SchedulerService(
 
     def _release_deferred_resumes(self) -> None:
         for job in self.store.list_jobs(statuses=[JobStatus.PAUSED, JobStatus.RECOVERABLE]):
-            if job.metadata.get("resume_after_worker_exit") and not self.supervisor.has_live_process(job.job_id):
+            if job.metadata.get("resume_after_worker_exit") and not self._supervisor_for_job(job).has_live_process(job.job_id):
                 self._handle_resume(job.job_id)
 
     def _handle_cancel(self, job_id: str | None) -> None:
@@ -493,7 +502,7 @@ class SchedulerService(
         if job is None or job.status.is_terminal:
             return
         self.store.update_job(job_id, metadata_updates={"resume_after_worker_exit": False})
-        if self.supervisor.request_cancel(job_id, reason="cancel requested"):
+        if self._supervisor_for_job(job).request_cancel(job_id, reason="cancel requested"):
             self.store.update_job(job_id, reason="cancel requested", hold=True)
             self.event_logger.emit("cancel_requested", job_id=job_id, payload={})
             return

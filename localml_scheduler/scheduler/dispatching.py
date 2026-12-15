@@ -530,6 +530,7 @@ class DispatchMixin:
         verified decision. Otherwise the planner chooses from the live queue;
         concurrent modes may repeat the loop to build a packed stack.
         """
+        self._dispatch_cpu_pending_work()
         concurrent_mode = bool(self.settings.gpu_scheduler.enabled)
         if not concurrent_mode and self._active_runs:
             return
@@ -539,7 +540,8 @@ class DispatchMixin:
         while True:
             active_job_ids = set(self._supervisor_active_job_ids())
             runnable = [
-                job for job in self._runnable_jobs() if job.job_id not in active_job_ids
+                job for job in self._runnable_jobs()
+                if job.resource_requirements.requires_gpu and job.job_id not in active_job_ids
             ]
             if not runnable:
                 return

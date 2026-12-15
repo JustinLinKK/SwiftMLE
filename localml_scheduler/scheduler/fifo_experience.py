@@ -66,7 +66,7 @@ class ExperienceStore:
                 del self.rows[min(self.rows, key=lambda k: (self.rows[k]['observed_unix'], k))]
         elif kind == 'control':
             self.control = deepcopy(payload['state'])
-        elif kind not in {'decision', 'history_query', 'episode_closed', 'context_demoted'}:
+        elif kind not in {'decision', 'history_query', 'episode_closed', 'context_demoted', 'exploration_retired'}:
             raise ValueError('unknown history event')
 
     def append(self, payload):

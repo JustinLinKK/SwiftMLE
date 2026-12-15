@@ -124,6 +124,18 @@ def get_impl_guideline_from_agent(agent):
                 else "• If a faithful adapter is impossible, omit CandidateAdapter; the staged result will be explicitly inconclusive and the GPU run may proceed after static preflight."
             ),
         ])
+    if os.environ.get("LIGHTNING_PREFLIGHT_V3") == "1":
+        guideline["Implementation guideline"].extend([
+            "**Shared Execution Contract (Staged Training Validation v0.3.0):**",
+            "• Keep module import free of file I/O, dataset downloads, training, and CUDA calls; run entry logic inside `train(state, context)` under `if __name__ == '__main__':`.",
+            "• Define top-level pure-literal `PREFLIGHT_SUBMISSION = {'version': 1, 'kind': 'pytorch', 'entrypoint': 'candidate:train', 'dependencies': [], 'resources': [{'name': 'train', 'kind': 'dataset', 'path': './input/train.csv', 'required': True, 'startup_read': True}], 'inputs': {'source': 'files', 'features': {'x': {'shape': ['batch', 8], 'dtype': 'float32'}}, 'target': {'shape': ['batch', 30], 'dtype': 'float32', 'convention': 'regression'}}, 'settings': {'seed': 42, 'train_batch_size': 16, 'cpu_batch_size': 2, 'precision': 'fp32', 'device': 'cuda', 'parameters': {}}, 'pipeline': {'dataset': 'candidate:dataset', 'transform': 'candidate:transform', 'collate': 'candidate:collate', 'model': 'candidate:model', 'optimizer': 'candidate:optimizer', 'forward': 'candidate:forward', 'loss': 'candidate:loss'}}` (adapt shapes/dtypes/resources to the real candidate; never invent synthetic proxies).",
+            "• For `kind: 'pytorch'`, implement shared `dataset(context)`, `transform(sample, context)`, `collate(samples, context)` (returning `{'features': ..., 'target': ...}`), `model(context)`, `optimizer(model, context)`, `forward(model, batch, context)`, `loss(outputs, batch, context)`; include `validation_dataset`, `validation_predict`, `validation_metric` together if declaring held-out validation.",
+            "• For non-neural `kind: 'cpu'` models (e.g., LightGBM/XGBoost/Ridge), set `kind: 'cpu'`, `settings.device = 'cpu'`, and expose `dataset`, `transform`, `collate`, `model`, `fit(model, batch, context)`, `predict(model, batch, context)` instead of optimizer/forward/loss.",
+        ])
+        if task_dir == "google-quest-challenge":
+            guideline["Implementation guideline"].append(
+                "• For google-quest-challenge, declare `./input/train.csv` (`startup_read: True`), `./input/test.csv` (`startup_read: False`), and `./input/sample_submission.csv` (`startup_read: False`), and keep all 30 target columns (`shape: ['batch', 30]`, `dtype: 'float32'`, `convention: 'regression'`)."
+            )
     enabled = {item.strip().lower() for item in os.environ.get("LIGHTNING_PLUGINS", "").split(",")}
     if "predictor" in enabled and not paired_v511_evidence:
         from localml_scheduler.adapters.predictor_prompt_guidance import calibration_guidance

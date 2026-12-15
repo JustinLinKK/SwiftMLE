@@ -49,6 +49,9 @@ class V511ProductionDispatchMixin:
         bridge = getattr(self, "_v511_bridge", None)
         if bridge is None:
             return super()._dispatch_pending_work()
+        dispatch_cpu = getattr(self, "_dispatch_cpu_pending_work", None)
+        if callable(dispatch_cpu):
+            dispatch_cpu()
         if getattr(self, "_v511_blocked", False):
             return
         if time.monotonic() < self._next_gpu_dispatch_attempt_at:
@@ -79,7 +82,10 @@ class V511ProductionDispatchMixin:
             self._v511_blocked = True
             self.logger.error("v5.1.1 active worker is absent from durable job store")
             return
-        queued = [job for job in self._runnable_jobs() if job.job_id not in active_ids]
+        queued = [
+            job for job in self._runnable_jobs()
+            if job.resource_requirements.requires_gpu and job.job_id not in active_ids
+        ]
         if not queued and not active:
             return
         terminal_jobs = []

@@ -56,7 +56,7 @@ def _job(baseline: str, *, learning_rate: float, max_steps: int = 20) -> Trainin
         priority=5,
         task_type="toy_classification",
         resource_requirements=ResourceRequirements(
-            requires_gpu=False,
+            requires_gpu=True,
             estimated_avg_vram_mb=512,
             estimated_ram_mb=512,
         ),
@@ -131,8 +131,8 @@ class GpuSchedulerIntegrationTest(unittest.TestCase):
             service = api.create_service(
                 supervisor=_supervisor(settings, include_cuda_process=True)
             )
-            # The runner is CPU-only; use simulated capacity without depending
-            # on host CUDA visibility or allocations from unrelated workloads.
+            # Exercise the GPU queue with simulated admission telemetry. The
+            # toy runner can use CPU when CUDA is hidden in portable test runs.
             service.telemetry_sampler.sample = lambda: None
             service.start(background=True)
             try:
@@ -202,11 +202,13 @@ class GpuSchedulerIntegrationTest(unittest.TestCase):
                 self.assertEqual(api.inspect(first.job_id).metadata["placement_mode"], "exclusive")
                 self.assertEqual(api.inspect(second.job_id).metadata["placement_mode"], "exclusive")
                 self.assertEqual(api.report()["packed_dispatches"], 0)
-                completed = sorted((api.inspect(job_id) for job_id in job_ids), key=lambda job: job.started_at)
+                # started_at can include an earlier deferred launch attempt;
+                # the worker refreshes last_dispatched_at on actual startup.
+                completed = sorted((api.inspect(job_id) for job_id in job_ids), key=lambda job: job.last_dispatched_at)
                 self.assertTrue(all(job.status == JobStatus.COMPLETED for job in completed))
                 self.assertLessEqual(
                     datetime.fromisoformat(completed[0].finished_at),
-                    datetime.fromisoformat(completed[1].started_at),
+                    datetime.fromisoformat(completed[1].last_dispatched_at),
                 )
             finally:
                 service.stop()

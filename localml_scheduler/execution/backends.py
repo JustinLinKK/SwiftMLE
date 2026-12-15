@@ -103,6 +103,22 @@ def _ensure_gpu_execution_slot_available(device_index: int) -> None:
 
 
 @dataclass(slots=True)
+class CpuBackend:
+    settings: SchedulerSettings
+    executor: SubprocessExecutor
+    name: str = "cpu"
+
+    def available(self) -> bool:
+        return True
+
+    def launch(self, jobs: list[TrainingJob]) -> list[WorkerProcessHandle]:
+        if len(jobs) != 1 or jobs[0].resource_requirements.requires_gpu:
+            raise ValueError("CPU FIFO expects one CPU-only job")
+        return [self.executor.start(jobs[0], extra_env={
+            "CUDA_VISIBLE_DEVICES": "", "NVIDIA_VISIBLE_DEVICES": "void"})]
+
+
+@dataclass(slots=True)
 class ExclusiveBackend:
     settings: SchedulerSettings
     executor: SubprocessExecutor

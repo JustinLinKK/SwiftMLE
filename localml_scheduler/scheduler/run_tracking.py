@@ -29,6 +29,7 @@ class RunTrackingMixin:
 
     def _poll_active_workers(self) -> None:
         """Reconcile worker exits and close groups that no longer have members."""
+        self._poll_cpu_workers()
         snapshots = self.supervisor.poll()
         if not snapshots:
             return

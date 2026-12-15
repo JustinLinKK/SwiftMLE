@@ -432,8 +432,9 @@ def run_candidate(
     if reason is None:
         return CandidateResult(process.returncode, stdout, stderr, False, time.monotonic() - started)
     name = f"lightning-candidate-{node_id}"
+    stop_failed = False
     try:
-        subprocess.run(
+        stop_proc = subprocess.run(
             [policy.docker_executable, "stop", "--time", "1", name],
             capture_output=True,
             text=True,
@@ -441,8 +442,21 @@ def run_candidate(
             env=environment,
             check=False,
         )
+        stop_failed = stop_proc.returncode != 0
     except (OSError, subprocess.TimeoutExpired):
-        pass
+        stop_failed = True
+    if stop_failed:
+        try:
+            subprocess.run(
+                [policy.docker_executable, "kill", name],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=environment,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -456,6 +470,7 @@ def run_candidate(
             pass
         process.wait()
     stop_deadline = time.monotonic() + _STOP_VERIFICATION_GRACE_SECONDS
+    forced_remove = False
     while True:
         status = subprocess.run(
             [
@@ -473,6 +488,25 @@ def run_candidate(
             raise RuntimeError("cannot verify stopped candidate container state")
         if name not in status.stdout.splitlines():
             break
+        if not forced_remove:
+            forced_remove = True
+            for action in ("kill", "rm"):
+                cmd = (
+                    [policy.docker_executable, "kill", name]
+                    if action == "kill"
+                    else [policy.docker_executable, "rm", "-f", name]
+                )
+                try:
+                    subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        env=environment,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
         remaining = stop_deadline - time.monotonic()
         if remaining <= 0:
             raise RuntimeError("stopped candidate container is still running")

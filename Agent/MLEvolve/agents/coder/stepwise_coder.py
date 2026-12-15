@@ -14,6 +14,7 @@ from __future__ import annotations
 from HWKD.hwkg.routing import hardware_phase
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import List, Tuple, Dict, Any
 
@@ -346,6 +347,10 @@ class MetaAgent:
             "- Assume previous steps have NOT been executed; do not skip execution steps and only read files or outputs.",
             "- All parts must work together seamlessly",
         ]
+        if os.environ.get("LIGHTNING_PREFLIGHT_V3") == "1":
+            prompt_instructions["Merge guidelines"].append(
+                "- MANDATORY (Preflight v0.3.0): Define a top-level pure-literal dictionary PREFLIGHT_SUBMISSION = {...} (keys: version=1, kind='pytorch'|'cpu', entrypoint='candidate:train', dependencies, resources, inputs, settings, pipeline) matching the merged hooks and def train(state, context):. Even if earlier steps omitted PREFLIGHT_SUBMISSION or top-level wrappers, you MUST faithfully synthesize PREFLIGHT_SUBMISSION and wrap execution in def train(state, context): called under if __name__ == '__main__': (keep module import free of training/IO/CUDA)."
+            )
 
         prompt: Dict[str, Any] = {
             "Introduction": introduction,
@@ -409,52 +414,66 @@ class MetaAgent:
 
 
 def create_default_step_agents() -> List[StepAgent]:
+    v3_enabled = os.environ.get("LIGHTNING_PREFLIGHT_V3") == "1"
+    data_guidelines = [
+        "Your responsibility: Load data from `./input`, clean, create features (preprocessing, encoding, augmentation), and split dataset into train/validation/test.",
+        "CRITICAL: This step MUST include BOTH data loading AND feature engineering. Do NOT only load the raw data. You must actively create, transform, and enhance features to improve model performance.",
+        "IMPORTANT: Apply feature engineering techniques such as feature scaling, encoding, transformation, and data augmentation methods appropriate for the task. Explore and implement feature engineering strategies that can enhance the model's ability to learn from the data.",
+        "CRITICAL: Do NOT build models, write training code, or perform evaluation. Focus ONLY on data preparation and feature engineering.",
+    ]
+    model_guidelines = [
+        "Your responsibility: Design the model architecture or choose reference pretrained model, loss function, and optimizer based on the task and the features from previous steps.",
+        "CRITICAL: Do NOT write the training loop, data processing, or feature engineering code. Only define the model, criterion, and optimizer objects.",
+        "IMPORTANT: Consider the task's evaluation metric (from the task description's Evaluation section) when designing the model. The model output format should be compatible with the required evaluation metric calculation.",
+        "IMPORTANT: When designing custom model architectures, include appropriate regularization components (e.g., Dropout layers) to prevent overfitting.",
+    ]
+    train_guidelines = [
+        "Your responsibility: Write the training loop that uses the data, features, model, loss function, and optimizer from previous steps. Include validation, metric tracking, save the best model. Then load the best model, calculate validation metric (must match task's Evaluation section), perform test inference, and save `submission.csv` to `./submission/` directory.",
+        "CRITICAL: Assume that all previous code steps have already been executed. You should start directly from the training step. Do NOT redefine or reload the data, features, model, loss function, or optimizer. These components are already defined and available from the previous steps.",
+        "CRITICAL: You MUST use the variables and objects defined in previous steps AS-IS. Do NOT replace, redesign, or substitute them with different approaches. Your ONLY job is to write the training/evaluation code for what was already defined — not to introduce new models or pipelines.",
+        "IMPORTANT: Your code should assume the data preprocessing, feature engineering, and model design steps have been completed. Simply use the existing variables without copying them.",
+        "CRITICAL: Validation metric computation must use the same prediction method as test inference, using training data only as reference, to avoid data leakage and ensure the metric reflects true generalization performance.",
+        "CRITICAL CONSISTENCY REQUIREMENT: Ensure that validation and test inference use IDENTICAL processing logic. Any differences in how validation and test data are handled (such as post-processing, reconstruction, or formatting) can cause large performance gaps between validation and test sets. Maintain consistency across all data processing steps for both validation and test phases.",
+        "CRITICAL: You MUST actively prevent overfitting. Do NOT only focus on validation set metrics, as this can easily cause the model to overfit. You can consider to use standard anti-overfitting techniques as default modeling strategies, including:",
+        "  - Data augmentation (when applicable to the task)",
+        "  - Early stopping (monitor validation metric and stop when it stops improving)",
+        "  - Regularization (weight decay, L1/L2 regularization)",
+        "  - Dropout (if using neural networks)",
+        "  - Other appropriate regularization techniques for the specific model type",
+        "CRITICAL: You MUST implement the exact evaluation metric as specified in the task description's 'Evaluation' section. Read the Evaluation section carefully and implement it precisely according to the exact formula, calculation steps, and aggregation method described.",
+        "CRITICAL: You MUST NOT use dummy, simplified, or approximate metrics. The validation metric must be a REAL and COMPLETE implementation of the task's evaluation metric as described in the Evaluation section, not an approximation, placeholder, or simplified version.",
+        "CRITICAL: If the Evaluation section specifies multiple thresholds, components, or aggregation steps, you MUST implement ALL of them. Do not skip any required calculation steps or use shortcuts.",
+        "CRITICAL: The metric calculation must match the Evaluation section exactly - use the same matching criteria, the same formula, the same thresholds (if any), and the same aggregation method as specified.",
+        "CRITICAL: The final line must be: `print(f'Final Validation Score: {{score}}')`. This is required for the score parser.",
+    ]
+    if v3_enabled:
+        data_guidelines.append(
+            "PREFLIGHT v0.3.0: Keep module import free of file I/O, downloads, and CUDA. Expose module-level dataset(context), transform(sample, context), and collate(samples, context) (returning {'features': {...}, 'target': ...})."
+        )
+        model_guidelines.append(
+            "PREFLIGHT v0.3.0: Keep module import free of CUDA calls. Expose module-level model(context), plus optimizer(model, context), forward(model, batch, context), loss(outputs, batch, context) for PyTorch OR fit(model, batch, context), predict(model, batch, context) for CPU models."
+        )
+        train_guidelines.append(
+            "PREFLIGHT v0.3.0: Put the complete training, validation, and submission generation logic inside def train(state, context): (reusing the shared hooks) and call it only under if __name__ == '__main__':."
+        )
     return [
         StepAgent(
             name="data_processing_and_feature_engineering",
             introduction="You are a Data Preparation Specialist responsible for data loading, cleaning, and feature engineering.",
             description="Load data from `./input` directory, perform cleaning, feature engineering, and create train/validation/test splits.",
-            guidelines=[
-                "Your responsibility: Load data from `./input`, clean, create features (preprocessing, encoding, augmentation), and split dataset into train/validation/test.",
-                "CRITICAL: This step MUST include BOTH data loading AND feature engineering. Do NOT only load the raw data. You must actively create, transform, and enhance features to improve model performance.",
-                "IMPORTANT: Apply feature engineering techniques such as feature scaling, encoding, transformation, and data augmentation methods appropriate for the task. Explore and implement feature engineering strategies that can enhance the model's ability to learn from the data.",
-                "CRITICAL: Do NOT build models, write training code, or perform evaluation. Focus ONLY on data preparation and feature engineering.",
-            ],
+            guidelines=data_guidelines,
         ),
         StepAgent(
             name="model_design",
             introduction="You are a Model Architect responsible for designing the model architecture, loss function, and optimizer.",
             description="Design the model architecture (including pretrained models), and define the loss function and optimizer.",
-            guidelines=[
-                "Your responsibility: Design the model architecture or choose reference pretrained model, loss function, and optimizer based on the task and the features from previous steps.",
-                "CRITICAL: Do NOT write the training loop, data processing, or feature engineering code. Only define the model, criterion, and optimizer objects.",
-                "IMPORTANT: Consider the task's evaluation metric (from the task description's Evaluation section) when designing the model. The model output format should be compatible with the required evaluation metric calculation.",
-                "IMPORTANT: When designing custom model architectures, include appropriate regularization components (e.g., Dropout layers) to prevent overfitting.",
-            ],
+            guidelines=model_guidelines,
         ),
         StepAgent(
             name="training_evaluation",
             introduction="You are a Training and Evaluation Expert responsible for implementing training, validation, and submission generation.",
             description="Implement the training loop, validation, metric tracking, model saving, and generate submission file.",
-            guidelines=[
-                "Your responsibility: Write the training loop that uses the data, features, model, loss function, and optimizer from previous steps. Include validation, metric tracking, save the best model. Then load the best model, calculate validation metric (must match task's Evaluation section), perform test inference, and save `submission.csv` to `./submission/` directory.",
-                "CRITICAL: Assume that all previous code steps have already been executed. You should start directly from the training step. Do NOT redefine or reload the data, features, model, loss function, or optimizer. These components are already defined and available from the previous steps.",
-                "CRITICAL: You MUST use the variables and objects defined in previous steps AS-IS. Do NOT replace, redesign, or substitute them with different approaches. Your ONLY job is to write the training/evaluation code for what was already defined — not to introduce new models or pipelines.",
-                "IMPORTANT: Your code should assume the data preprocessing, feature engineering, and model design steps have been completed. Simply use the existing variables without copying them.",
-                "CRITICAL: Validation metric computation must use the same prediction method as test inference, using training data only as reference, to avoid data leakage and ensure the metric reflects true generalization performance.",
-                "CRITICAL CONSISTENCY REQUIREMENT: Ensure that validation and test inference use IDENTICAL processing logic. Any differences in how validation and test data are handled (such as post-processing, reconstruction, or formatting) can cause large performance gaps between validation and test sets. Maintain consistency across all data processing steps for both validation and test phases.",
-                "CRITICAL: You MUST actively prevent overfitting. Do NOT only focus on validation set metrics, as this can easily cause the model to overfit. You can consider to use standard anti-overfitting techniques as default modeling strategies, including:",
-                "  - Data augmentation (when applicable to the task)",
-                "  - Early stopping (monitor validation metric and stop when it stops improving)",
-                "  - Regularization (weight decay, L1/L2 regularization)",
-                "  - Dropout (if using neural networks)",
-                "  - Other appropriate regularization techniques for the specific model type",
-                "CRITICAL: You MUST implement the exact evaluation metric as specified in the task description's 'Evaluation' section. Read the Evaluation section carefully and implement it precisely according to the exact formula, calculation steps, and aggregation method described.",
-                "CRITICAL: You MUST NOT use dummy, simplified, or approximate metrics. The validation metric must be a REAL and COMPLETE implementation of the task's evaluation metric as described in the Evaluation section, not an approximation, placeholder, or simplified version.",
-                "CRITICAL: If the Evaluation section specifies multiple thresholds, components, or aggregation steps, you MUST implement ALL of them. Do not skip any required calculation steps or use shortcuts.",
-                "CRITICAL: The metric calculation must match the Evaluation section exactly - use the same matching criteria, the same formula, the same thresholds (if any), and the same aggregation method as specified.",
-                "CRITICAL: The final line must be: `print(f'Final Validation Score: {{score}}')`. This is required for the score parser.",
-            ],
+            guidelines=train_guidelines,
         ),
     ]
 

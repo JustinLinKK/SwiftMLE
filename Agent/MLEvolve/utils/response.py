@@ -61,27 +61,56 @@ def trim_long_string(string, threshold=5100, k=2500):
     return f"{first_k_chars}\n ... [{truncated_len} characters truncated] ... \n{last_k_chars}"
 
 
+def _extract_line_fenced_blocks(text: str) -> list[str]:
+    """Extract markdown fenced blocks using line-anchored delimiters."""
+    open_re = re.compile(r"^[ \t]*```[ \t]*(?:python|py)?[ \t]*$", re.IGNORECASE)
+    close_re = re.compile(r"^[ \t]*```[ \t]*$")
+    blocks: list[str] = []
+    in_block = False
+    current_lines: list[str] = []
+    for line in text.splitlines():
+        if not in_block:
+            if open_re.match(line):
+                in_block = True
+                current_lines = []
+        else:
+            if close_re.match(line):
+                blocks.append("\n".join(current_lines))
+                in_block = False
+                current_lines = []
+            else:
+                current_lines.append(line)
+    return blocks
+
+
 def extract_code(text):
-    parsed_codes = []
-
-    matches = re.findall(r"```(python)?\n*(.*?)\n*```", text, re.DOTALL)
-    for match in matches:
-        code_block = match[1]
-        parsed_codes.append(code_block)
-
-    if len(parsed_codes) == 0:
-        matches = re.findall(r"^(```(python)?)?\n?(.*?)\n?(```)?$", text, re.DOTALL)
-        if matches:
-            code_block = matches[0][2]
-            parsed_codes.append(code_block)
-
+    parsed_codes = _extract_line_fenced_blocks(text)
     valid_code_blocks = [
-        format_code(c) for c in parsed_codes if is_valid_python_script(c)
+        format_code(c) for c in parsed_codes if c.strip() and is_valid_python_script(c)
     ]
+
+    if not valid_code_blocks:
+        fallback_codes = []
+        matches = re.findall(r"```(python)?\n*(.*?)\n*```", text, re.DOTALL)
+        for match in matches:
+            fallback_codes.append(match[1])
+
+        if len(fallback_codes) == 0:
+            matches = re.findall(r"^(```(python)?)?\n?(.*?)\n?(```)?$", text, re.DOTALL)
+            if matches:
+                fallback_codes.append(matches[0][2])
+
+        valid_code_blocks = [
+            format_code(c) for c in fallback_codes if is_valid_python_script(c)
+        ]
+
     return format_code("\n\n".join(valid_code_blocks))
 
 
 def extract_text_up_to_code(s):
+    match = re.search(r"(?m)^[ \t]*```", s)
+    if match:
+        return s[: match.start()].strip()
     if "```" not in s:
         return ""
     return s[: s.find("```")].strip()
