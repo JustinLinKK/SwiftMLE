@@ -90,6 +90,25 @@ def run(agent, node: SearchNode, *, static_report: dict | None = None) -> str:
             "These are possible issues, not confirmed failures; inspect the code before changing it.",
             *[str(item.get("message", "")) for item in warnings if isinstance(item, dict)],
         ]
+    startup_failure = (static_report or {}).get("startup_failure")
+    if isinstance(startup_failure, dict):
+        diags = []
+        for d in (startup_failure.get("diagnostics") or []):
+            if not (isinstance(d, dict) and d.get("message")):
+                continue
+            line = f"{d.get('code', 'RUN001')}: {d.get('message', '')}"
+            ev = d.get("evidence") or {}
+            if isinstance(ev, dict):
+                if ev.get("good_pattern"):
+                    line += f" | Good pattern: {ev['good_pattern']}"
+                if ev.get("fix_hint"):
+                    line += f" | Fix: {ev['fix_hint']}"
+            diags.append(line)
+        prompt["Instructions"]["Confirmed CPU startup failure"] = [
+            "CPU preflight already executed this candidate in isolation and observed a confirmed failure BEFORE GPU scheduling.",
+            "You MUST set needs_revision=true and repair the root cause with a SEARCH/REPLACE diff (for example, avoid unavailable tokenizers like `tiktoken` via `use_fast=False` or a local installed tokenizer, or fix broken tokenizer/dataset/model APIs).",
+            *(diags[:6] or [f"checker_status={startup_failure.get('checker_status')}"]),
+        ]
     if "Implementation guideline" in prompt["Instructions"]:
         prompt["Instructions"]["Implementation guideline"].extend(internet_clarification)
     else:

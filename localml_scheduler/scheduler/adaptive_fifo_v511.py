@@ -45,6 +45,7 @@ class AdaptiveFIFO511Controller(AdaptiveFIFOController):
         self._pending_exploration = self._trace_pending['target'] if self._trace_pending else None
         self._last_overhead_seconds = .01
         self._resource_veto_until = 0.
+        self._resource_cap_ceiling = None
 
     def _save_control(self):
         self.store.append({'kind': 'control', 'state': {
@@ -56,7 +57,8 @@ class AdaptiveFIFO511Controller(AdaptiveFIFOController):
             'namespace': self.store.namespace, 'episode': self.episode,
             'history_parent_sha256': self.store.parent, 'trace_control': deepcopy(self.store.control),
             'initial_hardware_alpha': self.initial_hardware_alpha, 'wall_offset': self.wall_offset,
-            'resource_veto_until': self._resource_veto_until}
+            'resource_veto_until': self._resource_veto_until,
+            'resource_cap_ceiling': self._resource_cap_ceiling}
 
     @classmethod
     def restore_state(cls, state, *, store):
@@ -73,6 +75,8 @@ class AdaptiveFIFO511Controller(AdaptiveFIFOController):
             raise ValueError('restored alpha exceeds hardware ceiling')
         result.admission_limit = base.admission_limit
         result._resource_veto_until = _number(state.get('resource_veto_until', 0.))
+        ceiling = state.get('resource_cap_ceiling')
+        result._resource_cap_ceiling = int(ceiling) if ceiling is not None else None
         for key in ('_order', '_accepted', '_launched', '_accepted_metadata', '_last_change', '_explored'):
             setattr(result, key, deepcopy(getattr(base, key)))
         # Raw windows are intentionally discarded after restart; pending debt is
@@ -102,6 +106,7 @@ class AdaptiveFIFO511Controller(AdaptiveFIFOController):
         if renew:
             self._resource_veto_until = now + self.options.evidence_ttl_seconds
         if resident_count < old:
+            self._resource_cap_ceiling = max(self._resource_cap_ceiling or 0, old)
             self.admission_limit = max(resident_count, old - 1)
             self._last_change = now
             if (self._trace_pending is not None
@@ -119,6 +124,39 @@ class AdaptiveFIFO511Controller(AdaptiveFIFOController):
             self._save_control()
             return True
         return renew
+
+    def observe_operator_resource_recovery(self, *, now, head_id, resident_count, evidence):
+        """Restore previously resource-capped concurrency once headroom and dwell recover."""
+        now = _number(now)
+        if (not isinstance(evidence, dict)
+                or evidence.get('allowed') is not True
+                or evidence.get('job_id') != head_id
+                or evidence.get('resident_count') != resident_count
+                or type(resident_count) is not int or resident_count < 1
+                or not self._queue_order or self._queue_order[0] != head_id):
+            raise ValueError('operator recovery lacks exact FIFO/resource proof')
+        if (self._resource_cap_ceiling is None
+                or self.admission_limit >= self._resource_cap_ceiling
+                or now < self._resource_veto_until
+                or (self._last_change is not None
+                    and now - self._last_change < self.options.dwell_seconds)
+                or resident_count < self.admission_limit):
+            return False
+        old = self.admission_limit
+        self.admission_limit = min(self._resource_cap_ceiling, old + 1)
+        if self.admission_limit >= self._resource_cap_ceiling:
+            self._resource_cap_ceiling = None
+        self._last_change = now
+        payload = {'kind': 'decision', 'at': now, 'episode': self.episode,
+                   'previous_alpha': old, 'alpha': self.admission_limit,
+                   'reason': 'verified_operator_resource_recovery',
+                   'occupancy': resident_count, 'fifo_head': head_id,
+                   'admission_evidence': deepcopy(evidence),
+                   'note': 'restored previously resource-capped concurrency after headroom returned'}
+        self.events.append(payload)
+        self.store.append(payload)
+        self._save_control()
+        return True
 
     @staticmethod
     def _fingerprint(profile):

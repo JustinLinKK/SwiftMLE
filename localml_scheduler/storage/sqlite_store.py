@@ -104,10 +104,49 @@ class SQLiteStateStore:
             connection.commit()
 
     def submit_job(self, job: TrainingJob) -> TrainingJob:
-        if not job.queue_sequence:
-            job.queue_sequence = self.next_queue_sequence()
         job.mark_status(JobStatus.PENDING, reason=job.status_reason)
-        self.save_job(job)
+        now = utc_now()
+        connection = self._connect()
+        connection.isolation_level = None
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            if not job.queue_sequence:
+                row = connection.execute(
+                    "SELECT COALESCE(MAX(queue_sequence), 0) AS value FROM jobs"
+                ).fetchone()
+                job.queue_sequence = int(row["value"]) + 1
+            payload_json = job.to_json()
+            connection.execute(
+                """
+                INSERT INTO jobs(job_id, status, priority, baseline_model_id, submitted_at, queue_sequence, payload_json, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    status=excluded.status,
+                    priority=excluded.priority,
+                    baseline_model_id=excluded.baseline_model_id,
+                    submitted_at=excluded.submitted_at,
+                    queue_sequence=excluded.queue_sequence,
+                    payload_json=excluded.payload_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    job.job_id,
+                    job.status.value,
+                    job.priority,
+                    job.baseline_model_id,
+                    job.submitted_at,
+                    job.queue_sequence,
+                    payload_json,
+                    now,
+                ),
+            )
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        finally:
+            connection.close()
         self.enqueue_command(CommandType.SUBMIT, job_id=job.job_id)
         self.log_event("job_submitted", job_id=job.job_id, payload={"priority": job.priority})
         return job

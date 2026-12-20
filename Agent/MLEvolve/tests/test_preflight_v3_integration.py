@@ -1151,3 +1151,354 @@ def test_run_candidate_timeout_forces_kill_and_rm(tmp_path: Path, monkeypatch):
     subcommands = [c[1] for c in calls]
     assert "kill" in subcommands
     assert "rm" in subcommands
+
+
+def test_v511_operator_resource_hold_and_recovery_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import time
+    import localml_scheduler.scheduler.adaptive_fifo_v511 as af511
+    import localml_scheduler.scheduler.v511_production_admission as admission_mod
+    import localml_scheduler.scheduler.v511_production_bridge as bridge_mod
+    from localml_scheduler.domain import PackingSpec, TrainingJob
+    from localml_scheduler.scheduler.v511_production_admission import ResourceSnapshot
+    from localml_scheduler.scheduler.v511_production_bridge import V511ProductionBridge
+
+    real_mono, real_time = time.monotonic, time.time
+    offset = {"dt": 0.0}
+    fake_time = SimpleNamespace(
+        monotonic=lambda: real_mono() + offset["dt"],
+        time=lambda: real_time() + offset["dt"],
+        perf_counter=time.perf_counter,
+    )
+    monkeypatch.setattr(af511, "time", fake_time)
+    monkeypatch.setattr(admission_mod, "time", fake_time)
+    monkeypatch.setattr(bridge_mod, "time", fake_time)
+
+    state_dir = tmp_path / "bridge"
+    bridge = V511ProductionBridge(
+        campaign_id="test-recovery",
+        state_dir=state_dir,
+        gpu_name="NVIDIA A100 80GB PCIe",
+    )
+    assert bridge.controller.admission_limit == 5
+
+    jobs = []
+    for seq in range(1, 7):
+        j = TrainingJob.create(
+            runner_target="builtins.print",
+            baseline_model_id=f"m{seq}",
+            baseline_model_path=__file__,
+            packing=PackingSpec(eligible=True, backend_allowlist=["cuda_process"]),
+        )
+        j.job_id = f"job-{seq}"
+        j.queue_sequence = seq
+        j.metadata["placement_backend"] = "cuda_process"
+        jobs.append(j)
+
+    bridge.observe(
+        queued=jobs,
+        active=[],
+        gpu_sample={"used_mib": 1000, "total_mib": 81920},
+        hardware_key="a100-pcie-80gb",
+        terminal_job_ids=set(),
+    )
+    for i in range(4):
+        bridge.on_worker_launched(jobs[i].job_id)
+
+    offset["dt"] += 1.0
+    bridge.observe(
+        queued=jobs[4:],
+        active=jobs[:4],
+        gpu_sample={"used_mib": 68000, "total_mib": 81920},
+        hardware_key="a100-pcie-80gb",
+        terminal_job_ids=set(),
+    )
+
+    probe_hold = bridge.inspect_operator_resource_limit(
+        queued=jobs[4:],
+        active=jobs[:4],
+        snapshot=ResourceSnapshot(68000, 81920, 10000, 257573, fake_time.monotonic()),
+        max_parallel=5,
+        hardware_key="a100-pcie-80gb",
+        packing_backend="cuda_process",
+        backend_available={"exclusive": True, "cuda_process": True},
+        trusted_reservations={},
+        opaque_envelope_mib=(10000, 8192),
+    )
+    assert probe_hold.reason == "operator_envelope_exceeds_budget"
+    assert bridge.observe_operator_resource_hold(probe_hold) is True
+    assert bridge.controller.admission_limit == 4
+    assert bridge.controller._resource_cap_ceiling == 5
+
+    # Disk persistence across reload preserves _resource_cap_ceiling
+    reloaded = V511ProductionBridge(
+        campaign_id="test-recovery",
+        state_dir=state_dir,
+        gpu_name="NVIDIA A100 80GB PCIe",
+    )
+    assert reloaded.controller.admission_limit == 4
+    assert reloaded.controller._resource_cap_ceiling == 5
+
+    # Recovery rejected before _resource_veto_until expires
+    offset["dt"] += 10.0
+    reloaded.observe(
+        queued=jobs[4:],
+        active=jobs[:4],
+        gpu_sample={"used_mib": 10000, "total_mib": 81920},
+        hardware_key="a100-pcie-80gb",
+        terminal_job_ids=set(),
+    )
+    probe_free = reloaded.inspect_operator_resource_limit(
+        queued=jobs[4:],
+        active=jobs[:4],
+        snapshot=ResourceSnapshot(10000, 81920, 10000, 257573, fake_time.monotonic()),
+        max_parallel=5,
+        hardware_key="a100-pcie-80gb",
+        packing_backend="cuda_process",
+        backend_available={"exclusive": True, "cuda_process": True},
+        trusted_reservations={},
+        opaque_envelope_mib=(10000, 8192),
+    )
+    assert probe_free.allowed is True
+    assert reloaded.observe_operator_resource_recovery(probe_free) is False
+
+    # After veto TTL + dwell expires, concurrency recovers back to 5
+    offset["dt"] += reloaded.controller.options.evidence_ttl_seconds + reloaded.controller.options.dwell_seconds + 1.0
+    reloaded.observe(
+        queued=jobs[4:],
+        active=jobs[:4],
+        gpu_sample={"used_mib": 10000, "total_mib": 81920},
+        hardware_key="a100-pcie-80gb",
+        terminal_job_ids=set(),
+    )
+    probe_free2 = reloaded.inspect_operator_resource_limit(
+        queued=jobs[4:],
+        active=jobs[:4],
+        snapshot=ResourceSnapshot(10000, 81920, 10000, 257573, fake_time.monotonic()),
+        max_parallel=5,
+        hardware_key="a100-pcie-80gb",
+        packing_backend="cuda_process",
+        backend_available={"exclusive": True, "cuda_process": True},
+        trusted_reservations={},
+        opaque_envelope_mib=(10000, 8192),
+    )
+    assert reloaded.observe_operator_resource_recovery(probe_free2) is True
+    assert reloaded.controller.admission_limit == 5
+    assert reloaded.controller._resource_cap_ceiling is None
+
+
+def test_result_parse_fast_path_skips_llm_on_exception_without_csv(tmp_path: Path, monkeypatch):
+    from agents import result_parse_agent
+    from utils.metric import WorstMetricValue
+
+    (tmp_path / "submission").mkdir()
+    agent = SimpleNamespace(
+        cfg=SimpleNamespace(workspace_dir=tmp_path, data_dir=tmp_path, exp_id="google-quest-challenge"),
+        acfg=SimpleNamespace(
+            use_global_memory=False,
+            check_data_leakage=False,
+            feedback=SimpleNamespace(model="m", temp=1.0),
+        ),
+        metric_maximize=True,
+        task_desc="test task",
+        global_memory=None,
+    )
+    monkeypatch.setattr(result_parse_agent, "query", lambda *a, **k: (_ for _ in ()).throw(AssertionError("LLM query should not be called")))
+
+    node = SearchNode(parent=None, plan="test", code="print(1)", stage="draft")
+    res = ExecutionResult(term_out=["Traceback...", "ValueError: tiktoken missing"], exec_time=12.3, exc_type="ValueError", exc_info={}, exc_stack=[])
+    parsed = result_parse_agent.run(agent, node, res)
+    assert parsed.is_buggy is True
+    assert isinstance(parsed.metric, WorstMetricValue)
+    assert parsed.metric.value is None
+    assert "ValueError" in parsed.analysis
+    assert "tiktoken missing" in parsed.analysis
+
+
+def test_is_offline_hub_cache_miss_helper():
+    from model_preflight.execution.startup_pipeline import _is_offline_hub_cache_miss
+
+    class LocalEntryNotFoundError(OSError):
+        pass
+
+    assert _is_offline_hub_cache_miss(LocalEntryNotFoundError("not cached")) is True
+    assert _is_offline_hub_cache_miss(OSError("Cannot find the requested files in the cached path and offline mode is enabled")) is True
+    assert _is_offline_hub_cache_miss(ValueError("`tiktoken` is required to read a `tiktoken` file")) is False
+    assert _is_offline_hub_cache_miss(PermissionError("network access is disabled by Model Preflight")) is False
+
+
+def test_v3_manifest_normalizes_dynamic_seq_shapes_and_resource_limits(tmp_path: Path):
+    work = tmp_path / "work"
+    inp = work / "input"
+    inp.mkdir(parents=True)
+    for name in ("train.csv", "test.csv", "sample_submission.csv"):
+        (inp / name).write_text("id,col\n1,0.5\n", encoding="utf-8")
+
+    src_dir = work / "scheduler_sources" / "seq1"
+    src_dir.mkdir(parents=True)
+    py_src = src_dir / "runfile.py"
+    code = """
+PREFLIGHT_SUBMISSION = {
+    'version': 1,
+    'kind': 'pytorch',
+    'entrypoint': 'candidate:train',
+    'dependencies': [],
+    'resources': [
+        {'name': 'train', 'kind': 'dataset', 'path': './input/train.csv', 'required': True, 'startup_read': True},
+    ],
+    'inputs': {
+        'source': 'files',
+        'features': {
+            'input_ids': {'shape': ['batch', 512], 'dtype': 'int64'},
+            'attention_mask': {'shape': ['B', 512], 'dtype': 'int64'},
+            'meta': {'shape': ['batch', 8], 'dtype': 'float32'},
+        },
+        'target': {'shape': ['batch', 30], 'dtype': 'float32', 'convention': 'regression'},
+    },
+    'settings': {'seed': 42, 'train_batch_size': 16, 'cpu_batch_size': 2, 'precision': 'fp32', 'device': 'cuda', 'parameters': {}},
+    'pipeline': {
+        'dataset': 'candidate:dataset',
+        'transform': 'candidate:transform',
+        'collate': 'candidate:collate',
+        'model': 'candidate:model',
+        'optimizer': 'candidate:optimizer',
+        'forward': 'candidate:forward',
+        'loss': 'candidate:loss',
+    },
+}
+"""
+    py_src.write_text(code, encoding="utf-8")
+    manifest_path, meta = build_v3_manifest(
+        source_path=py_src,
+        code=code,
+        node_id="seq1",
+        task_name="google-quest-challenge",
+        data_dir=inp,
+        run_wd=work,
+        target_gpu_name="NVIDIA A100-80GB",
+    )
+    assert manifest_path is not None and not meta.get("contract_issues")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    feats = manifest["submission"]["inputs"]["features"]
+    assert feats["input_ids"]["shape"] == ["batch", None]
+    assert feats["attention_mask"]["shape"] == ["batch", None]
+    assert feats["meta"]["shape"] == ["batch", 8]
+    assert manifest["execution"]["maximum_cpu_memory_mb"] == 12288
+    assert manifest["execution"]["maximum_processes"] == 512
+
+
+def test_merged_code_quality_db_blocks_bad_candidate_and_feeds_code_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from agents import code_review_agent
+
+    work = tmp_path / "work"
+    inp = work / "input"
+    inp.mkdir(parents=True)
+    for name in ("train.csv", "test.csv", "sample_submission.csv"):
+        (inp / name).write_text("id,col\n1,0.5\n", encoding="utf-8")
+
+    src_dir = work / "scheduler_sources" / "bad_bce"
+    src_dir.mkdir(parents=True)
+    py_src = src_dir / "runfile.py"
+    bad_code = """
+import torch
+import torch.nn as nn
+
+PREFLIGHT_SUBMISSION = {
+    'version': 1,
+    'kind': 'pytorch',
+    'entrypoint': 'candidate:train',
+    'dependencies': [],
+    'resources': [
+        {'name': 'train', 'kind': 'dataset', 'path': './input/train.csv', 'required': True, 'startup_read': True},
+    ],
+    'inputs': {
+        'source': 'files',
+        'features': {'x': {'shape': ['batch', 8], 'dtype': 'float32'}},
+        'target': {'shape': ['batch', 30], 'dtype': 'float32', 'convention': 'regression'},
+    },
+    'settings': {'seed': 42, 'train_batch_size': 16, 'cpu_batch_size': 2, 'precision': 'fp32', 'device': 'cuda', 'parameters': {}},
+    'pipeline': {
+        'dataset': 'candidate:dataset',
+        'transform': 'candidate:transform',
+        'collate': 'candidate:collate',
+        'model': 'candidate:model',
+        'optimizer': 'candidate:optimizer',
+        'forward': 'candidate:forward',
+        'loss': 'candidate:loss',
+    },
+}
+
+def dataset(context): return []
+def transform(sample, context): return sample
+def collate(samples, context): return {'features': {'x': torch.zeros(len(samples), 8)}, 'target': torch.zeros(len(samples), 30)}
+def model(context): return nn.Linear(8, 30)
+def optimizer(model, context): return torch.optim.AdamW(model.parameters(), lr=1e-3)
+def forward(model, batch, context): return model(batch['features']['x'])
+def loss(outputs, batch, context):
+    crit = nn.BCELoss()
+    with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+        return crit(outputs, batch['target'])
+def train(state, context): pass
+"""
+    py_src.write_text(bad_code, encoding="utf-8")
+    manifest_path, meta = build_v3_manifest(
+        source_path=py_src,
+        code=bad_code,
+        node_id="bad_bce",
+        task_name="google-quest-challenge",
+        data_dir=inp,
+        run_wd=work,
+        target_gpu_name="NVIDIA A100-80GB",
+    )
+    assert manifest_path is not None and not meta.get("contract_issues")
+    report = mp_check(manifest_path)
+    stage_map = {s.name: s for s in report.stages}
+    assert stage_map["static_source"].status is StageStatus.FAIL
+    assert stage_map["startup"].status is StageStatus.SKIPPED
+    assert report.overall_status.value == "FAIL"
+    assert report.gpu_submission_recommended is False
+    hwk_diags = [d for d in report.diagnostics if d.code == "HWK_AMP_BCE001"]
+    assert hwk_diags and hwk_diags[0].evidence.get("fix_hint")
+
+    captured = {}
+
+    def _fake_query(system_message, **kwargs):
+        captured["prompt"] = system_message
+        return {"needs_revision": False, "summary": "ok"}
+
+    monkeypatch.setattr(code_review_agent, "query", _fake_query)
+    fake_agent = SimpleNamespace(
+        task_desc="test",
+        cfg=SimpleNamespace(exec=SimpleNamespace(timeout=600), pretrain_model_dir=""),
+        acfg=SimpleNamespace(use_diff_mode=True, code=SimpleNamespace(model="m", temp=0.0)),
+    )
+    fake_node = SearchNode(parent=None, plan="test", code=bad_code, stage="draft")
+    startup_failure = {
+        "checker_status": "FAIL",
+        "diagnostics": [d.to_dict() for d in hwk_diags],
+    }
+    code_review_agent.run(fake_agent, fake_node, static_report={"startup_failure": startup_failure})
+    failure_lines = captured["prompt"]["Instructions"]["Confirmed CPU startup failure"]
+    assert any("HWK_AMP_BCE001" in line and "BCEWithLogitsLoss" in line for line in failure_lines)
+
+
+def test_sqlite_store_submit_job_assigns_unique_queue_sequences_concurrently(tmp_path: Path):
+    from concurrent.futures import ThreadPoolExecutor
+    from localml_scheduler.config import SchedulerSettings
+    from localml_scheduler.domain import PackingSpec, TrainingJob
+    from localml_scheduler.storage.sqlite_store import SQLiteStateStore
+
+    settings = SchedulerSettings(runtime_root=tmp_path / "runtime")
+    store = SQLiteStateStore(settings)
+
+    def _submit(i: int) -> int:
+        job = TrainingJob.create(
+            runner_target="builtins.print",
+            baseline_model_id=f"m-{i}",
+            baseline_model_path=__file__,
+            packing=PackingSpec(eligible=True),
+        )
+        return store.submit_job(job).queue_sequence
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        seqs = list(pool.map(_submit, range(12)))
+    assert sorted(seqs) == list(range(1, 13))

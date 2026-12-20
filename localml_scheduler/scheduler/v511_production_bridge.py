@@ -169,6 +169,18 @@ class V511ProductionBridge:
             self._persist()
         return changed
 
+    def observe_operator_resource_recovery(self, decision: AdmissionDecision) -> bool:
+        if (not isinstance(decision, AdmissionDecision)
+                or decision.job_id != (self._last_queue[0] if self._last_queue else None)
+                or decision.controller_alpha != self.controller.max_alpha):
+            raise ValueError("resource probe does not match current FIFO head")
+        changed = self.controller.observe_operator_resource_recovery(
+            now=time.monotonic(), head_id=decision.job_id,
+            resident_count=decision.resident_count, evidence=decision.to_dict())
+        if changed:
+            self._persist()
+        return changed
+
     def on_worker_launched(self, job_id: str) -> None:
         """Persist one successful worker birth; an uncertain crash holds restart."""
         if not self._last_queue or self._last_queue[0] != job_id:

@@ -131,6 +131,7 @@ def get_impl_guideline_from_agent(agent):
             "• Define top-level pure-literal `PREFLIGHT_SUBMISSION = {'version': 1, 'kind': 'pytorch', 'entrypoint': 'candidate:train', 'dependencies': [], 'resources': [{'name': 'train', 'kind': 'dataset', 'path': './input/train.csv', 'required': True, 'startup_read': True}], 'inputs': {'source': 'files', 'features': {'x': {'shape': ['batch', 8], 'dtype': 'float32'}}, 'target': {'shape': ['batch', 30], 'dtype': 'float32', 'convention': 'regression'}}, 'settings': {'seed': 42, 'train_batch_size': 16, 'cpu_batch_size': 2, 'precision': 'fp32', 'device': 'cuda', 'parameters': {}}, 'pipeline': {'dataset': 'candidate:dataset', 'transform': 'candidate:transform', 'collate': 'candidate:collate', 'model': 'candidate:model', 'optimizer': 'candidate:optimizer', 'forward': 'candidate:forward', 'loss': 'candidate:loss'}}` (adapt shapes/dtypes/resources to the real candidate; never invent synthetic proxies).",
             "• For `kind: 'pytorch'`, implement shared `dataset(context)`, `transform(sample, context)`, `collate(samples, context)` (returning `{'features': ..., 'target': ...}`), `model(context)`, `optimizer(model, context)`, `forward(model, batch, context)`, `loss(outputs, batch, context)`; include `validation_dataset`, `validation_predict`, `validation_metric` together if declaring held-out validation.",
             "• For non-neural `kind: 'cpu'` models (e.g., LightGBM/XGBoost/Ridge), set `kind: 'cpu'`, `settings.device = 'cpu'`, and expose `dataset`, `transform`, `collate`, `model`, `fit(model, batch, context)`, `predict(model, batch, context)` instead of optimizer/forward/loss.",
+            "• Ensure `PREFLIGHT_SUBMISSION['inputs']['features']` keys exactly match the dict keys returned by `collate(samples, context)['features']` (declare `token_type_ids` or extra numeric features if collated), and use `['batch', None]` for dynamically padded sequence tensors.",
         ])
         if task_dir == "google-quest-challenge":
             guideline["Implementation guideline"].append(
@@ -167,6 +168,13 @@ def get_impl_guideline(
         f"**Resource Budget**: Time left ≈ {_format_time(tot_time_remaining)} | Steps left = {steps_remaining} | Max execution time per run = {humanize.naturaldelta(exec_timeout)}",
         "",
         f"**Note:** Code execution MUST complete within {humanize.naturaldelta(exec_timeout)} (hard limit) — any solution exceeding this will be invalid. Within this constraint, prioritize performance and optimization.",
+        *(
+            [
+                "• **Compute-efficient execution**: Target <=180–240s per run (well under the 600s hard timeout) via mixed precision (`torch.amp.autocast('cuda', dtype=torch.bfloat16)` on Ampere+ or `fp16`), dynamic sequence padding to batch max length, vectorized preprocessing, and validation early stopping. During draft and early exploration, use compact fast validation (e.g., 1–3 folds or 2–3 epochs with early stopping) rather than 500s multi-backbone sweeps; reserve heavier multi-fold ensembles only for late top-scoring refinements, and break cleanly with >=60s remaining before the hard timeout so validation and `./submission/submission.csv` always finish."
+            ]
+            if exec_timeout >= 180
+            else []
+        ),
         "🎯 **CRITICAL REQUIREMENTS** (Non-Negotiable):",
         "",
         "**1. Model Inference for ALL Predictions**",

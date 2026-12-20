@@ -216,11 +216,36 @@ class AgentSearch:
                         logger.info(f"Node {result_node.id} from init_solution, skipping code review")
                     else:
                         try:
-                            static_report = getattr(attempt, "static_report", None)
+                            static_report = dict(getattr(attempt, "static_report", None) or {})
+                            if attempt is not None and hasattr(attempt, "poll"):
+                                cur_preflight = attempt.poll()
+                                if (
+                                    isinstance(cur_preflight, dict)
+                                    and cur_preflight.get("terminal")
+                                    and not cur_preflight.get("admission_allowed")
+                                ):
+                                    static_report["startup_failure"] = cur_preflight
                             reviewed_code = code_review_agent.run(
                                 self, result_node,
                                 **({"static_report": static_report} if static_report else {}),
                             )
+                            if (
+                                reviewed_code.strip() == result_node.code.strip()
+                                and "startup_failure" not in static_report
+                                and attempt is not None
+                                and hasattr(attempt, "poll")
+                            ):
+                                cur_preflight = attempt.poll()
+                                if (
+                                    isinstance(cur_preflight, dict)
+                                    and cur_preflight.get("terminal")
+                                    and not cur_preflight.get("admission_allowed")
+                                ):
+                                    logger.info("Node %s failed CPU startup during review; invoking targeted repair", result_node.id)
+                                    static_report["startup_failure"] = cur_preflight
+                                    reviewed_code = code_review_agent.run(
+                                        self, result_node, static_report=static_report,
+                                    )
                         except BaseException:
                             if attempt is not None:
                                 attempt.discard()
@@ -231,6 +256,9 @@ class AgentSearch:
                                 attempt.discard()
                                 attempt = None
                             result_node.code = reviewed_code
+                            if callable(begin_speculation):
+                                revised_attempt = begin_speculation(result_node.code, result_node.id)
+                                attempt = revised_attempt if revised_attempt is not False else None
                         else:
                             logger.info(f"Node {result_node.id} passed code review without changes")
 

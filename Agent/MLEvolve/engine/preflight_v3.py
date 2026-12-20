@@ -379,14 +379,26 @@ def _normalize_tensor_shape_spec(shape: Any) -> Any:
     return normalized
 
 
+_DYNAMIC_SEQ_FEATURES = frozenset({"input_ids", "attention_mask", "token_type_ids", "position_ids"})
+
+
 def _normalize_tensor_shapes(inputs_cfg: Any) -> None:
     if not isinstance(inputs_cfg, dict):
         return
     features = inputs_cfg.get("features")
     if isinstance(features, dict):
-        for spec in features.values():
+        for name, spec in features.items():
             if isinstance(spec, dict) and "shape" in spec:
-                spec["shape"] = _normalize_tensor_shape_spec(spec["shape"])
+                norm = _normalize_tensor_shape_spec(spec["shape"])
+                if (
+                    name in _DYNAMIC_SEQ_FEATURES
+                    and isinstance(norm, list)
+                    and len(norm) == 2
+                    and norm[0] == "batch"
+                    and isinstance(norm[1], int)
+                ):
+                    norm[1] = None
+                spec["shape"] = norm
     target = inputs_cfg.get("target")
     if isinstance(target, dict) and "shape" in target:
         target["shape"] = _normalize_tensor_shape_spec(target["shape"])
@@ -577,6 +589,8 @@ def build_v3_manifest(
             "reduced_workload": bool(reduced_workload),
             "total_timeout_seconds": capped_timeout,
             "cpu_timeout_seconds": capped_timeout,
+            "maximum_cpu_memory_mb": 12288,
+            "maximum_processes": 512,
             "cache": False,
         },
     }

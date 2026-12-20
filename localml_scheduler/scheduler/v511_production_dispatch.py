@@ -266,6 +266,24 @@ class V511ProductionDispatchMixin:
                                                job_id=resource_probe.job_id,
                                                payload={"alpha": bridge.controller.admission_limit,
                                                         "resource_probe": resource_probe.to_dict()})
+                elif resource_probe.allowed and decision.reason == "controller_capacity":
+                    previous_alpha = bridge.controller.admission_limit
+                    if bridge.observe_operator_resource_recovery(resource_probe):
+                        if bridge.controller.admission_limit != previous_alpha:
+                            self.event_logger.emit("v511_operator_resource_target_recovered",
+                                                   job_id=resource_probe.job_id,
+                                                   payload={"alpha": bridge.controller.admission_limit,
+                                                            "resource_probe": resource_probe.to_dict()})
+                        decision = bridge.decide(
+                            queued=queued, active=active, snapshot=snapshot,
+                            max_parallel=self.settings.gpu_scheduler.parallel_job_cap,
+                            hardware_key=hardware_key,
+                            packing_backend=self.settings.gpu_scheduler.packing_backend,
+                            backend_available=self.supervisor.available_backends(),
+                            trusted_reservations={},
+                            opaque_envelope_mib=opaque_envelope,
+                            prepared_memory_advisories=memory_advisories,
+                        )
         except (ValueError, TypeError, RuntimeError, OSError, KeyError) as exc:
             self._v511_blocked = True
             self.logger.error("v5.1.1 admission failed closed: %s", exc)

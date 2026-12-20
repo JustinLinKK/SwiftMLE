@@ -483,12 +483,25 @@ def _save_to_global_memory(agent, node: SearchNode):
 
 
 def run(agent, node: SearchNode, exec_result: ExecutionResult) -> SearchNode:
+    node.absorb_exec_result(exec_result)
+    has_csv_submission = _check_submission_file(agent, node)
+    if exec_result.exc_type is not None and not has_csv_submission:
+        non_empty = [line.strip() for line in (exec_result.term_out or []) if isinstance(line, str) and line.strip()]
+        tail = "\n".join(non_empty[-15:])[:1500]
+        node.is_buggy = True
+        node.metric = WorstMetricValue()
+        node.code_summary = None
+        node.analysis = (
+            f"Execution failed with {exec_result.exc_type} and produced no submission file.\n"
+            f"Output tail:\n{tail}"
+        )
+        logger.info(f"[parse] node {node.id}: FAIL (fast-path, exc_type={exec_result.exc_type}) | metric=None")
+        return node
+
     max_retries = 3
     for retry_idx in range(max_retries):
         try:
             logger.info(f"Agent is parsing execution results for node {node.id}")
-
-            node.absorb_exec_result(exec_result)
 
             introduction = _build_introduction(agent)
             prompt = {
