@@ -1,4 +1,4 @@
-"""Unit and integration tests for Model Preflight v0.3.0 + MLEvolve integration."""
+"""Unit and integration tests for Model Preflight v0.4.x + MLEvolve integration."""
 
 from __future__ import annotations
 
@@ -200,6 +200,7 @@ def test_build_v3_manifest_hashes_targets_and_cpu_routing(tmp_path: Path):
     loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert loaded["submission"]["entrypoint"] == "runfile:train"
     assert loaded["submission"]["pipeline"]["dataset"] == "runfile:dataset"
+    assert loaded["submission"]["dependencies"] == []
     assert loaded["submission"]["target_environment"]["gpu"]["name"] == "NVIDIA A10"
     assert loaded["execution"]["reduced_workload"] is True
     assert loaded["execution"]["cache"] is False
@@ -247,6 +248,159 @@ def test_five_state_admission_taxonomy_and_fail_closed():
         assert res["admission_allowed"] is exp_allowed
         assert res["validated"] is exp_val
         assert res["provisional"] is exp_prov
+
+
+def _bind_triton_contract(tmp_path: Path, *, kind="triton", dependencies=None, target=True):
+    contract = {
+        "version": 1, "kind": kind, "entrypoint": "candidate:train",
+        "code_files": ["helpers.py"], "dependencies": dependencies or [], "resources": [],
+        "inputs": {"source": "procedural", "features": {
+            "x": {"shape": ["batch", 17], "dtype": "float32"}}, "target": None},
+        "settings": {},
+        "pipeline": {role: "candidate:" + role for role in (
+            ("inputs",) if kind == "triton" else
+            ("dataset", "transform", "collate", "model", "optimizer", "forward", "loss"))},
+        "operators": {"scale": {
+            "backend": "triton", "implementation": "candidate:wrapper",
+            "cpu_reference": "candidate:reference", "inputs": [
+                {"shape": [17], "dtype": "float32"}], "gradient_inputs": [],
+            "triton": {"kernels": ["candidate:kernel", "helpers:helper"],
+                       "configurations": {"candidate:kernel": {"BLOCK": 32, "num_warps": 4}}}}},
+    }
+    if target:
+        contract["target_environment"] = {
+            "device": "cuda", "gpu": {"name": "NVIDIA A10"}, "platform": {"os": "linux"},
+            "software": {"triton": "3.6.0"}}
+    code = "PREFLIGHT_SUBMISSION = " + repr(contract) + "\n"
+    source = tmp_path / "staged_candidate.py"
+    source.write_text(code, encoding="utf-8")
+    (tmp_path / "helpers.py").write_text("def helper(x): return x\n", encoding="utf-8")
+    path, meta = build_v3_manifest(
+        source_path=source, code=code, node_id="triton", task_name="triton",
+        data_dir=tmp_path, run_wd=tmp_path,
+    )
+    assert path is not None and meta["requires_gpu"] is True
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("kind", ["triton", "pytorch"])
+def test_triton_manifest_binds_references_and_observed_required_pins(tmp_path, monkeypatch, kind):
+    from engine import preflight_v3
+    from model_preflight.manifest.submission import validate_submission
+
+    versions = {"torch": "2.10.0+cu128", "triton": "3.6.0", "numpy": "2.3.0"}
+    monkeypatch.setattr(preflight_v3.importlib.metadata, "version", versions.__getitem__)
+    monkeypatch.setattr(preflight_v3, "_populate_default_software", lambda _: pytest.fail("guessed target"))
+    manifest = _bind_triton_contract(tmp_path, kind=kind, dependencies=[
+        {"name": "torch"}, {"name": "triton", "version": "auto"}])
+    submission = manifest["submission"]
+    assert manifest["candidate"]["kind"] == submission["kind"] == kind
+    assert submission["settings"]["device"] == "cuda"
+    assert submission["entrypoint"] == "staged_candidate:train"
+    assert all(ref.startswith("staged_candidate:") for ref in submission["pipeline"].values())
+    operator = submission["operators"]["scale"]
+    assert operator["implementation"] == "staged_candidate:wrapper"
+    assert operator["cpu_reference"] == "staged_candidate:reference"
+    assert operator["triton"]["kernels"] == ["staged_candidate:kernel", "helpers:helper"]
+    assert operator["triton"]["configurations"] == {
+        "staged_candidate:kernel": {"BLOCK": 32, "num_warps": 4}}
+    assert {dep["name"]: dep["version"] for dep in submission["dependencies"]} == versions
+    assert submission["target_environment"]["software"] == {"triton": "3.6.0"}
+    assert manifest["target"]["profile"] == "unknown"
+    validation = validate_submission(manifest)
+    assert validation.status == "PASS", validation.issues
+    assert validation.contract_sha256
+
+
+@pytest.mark.parametrize("dependency,expected_code", [
+    ({"name": "triton", "version": "0.0.1"}, "SET001"),
+    ({"name": "triton", "version": "3.6.0", "required": False}, "SUB001"),
+    ({"name": "triton", "required": False}, "SUB001"),
+])
+def test_triton_explicit_or_optional_pins_are_not_repaired(tmp_path, dependency, expected_code):
+    from model_preflight.manifest.submission import validate_submission
+
+    other = {"name": "unrelated-package", "version": "1.2.3", "required": False}
+    manifest = _bind_triton_contract(tmp_path, dependencies=[dependency, other])
+    assert manifest["submission"]["dependencies"][:2] == [dependency, other]
+    assert sum(dep["name"] == "triton" for dep in manifest["submission"]["dependencies"]) == 1
+    validation = validate_submission(manifest)
+    assert validation.status == "FAIL"
+    assert any(issue.code == expected_code for issue in validation.issues)
+
+
+def test_missing_triton_package_remains_a_setup_failure(tmp_path, monkeypatch):
+    from engine import preflight_v3
+    from model_preflight.manifest.submission import validate_submission
+
+    original_version = preflight_v3.importlib.metadata.version
+
+    def version(name):
+        if name == "triton":
+            raise preflight_v3.importlib.metadata.PackageNotFoundError(name)
+        return original_version(name)
+
+    monkeypatch.setattr(preflight_v3.importlib.metadata, "version", version)
+    manifest = _bind_triton_contract(tmp_path)
+    dependency = next(dep for dep in manifest["submission"]["dependencies"] if dep["name"] == "triton")
+    assert dependency["version"] == "missing"
+    validation = validate_submission(manifest)
+    assert validation.status == "FAIL"
+    assert any(issue.code == "SET001" for issue in validation.issues)
+
+
+def test_triton_missing_target_is_not_replaced_with_local_or_default_metadata(tmp_path, monkeypatch):
+    from engine import preflight_v3
+    from model_preflight.manifest.submission import validate_submission
+
+    monkeypatch.delenv("LIGHTNING_TARGET_GPU_NAME", raising=False)
+    monkeypatch.delenv("MLEVOLVE_HWKG_HARDWARE_ID", raising=False)
+    monkeypatch.setattr(preflight_v3, "_populate_default_software", lambda _: pytest.fail("guessed target"))
+    manifest = _bind_triton_contract(tmp_path, target=False)
+    target = manifest["submission"]["target_environment"]
+    assert target == {"device": "cuda", "gpu": {}, "software": {}, "platform": {}}
+    validation = validate_submission(manifest)
+    assert validation.status == "FAIL"
+    assert any("intended GPU" in issue.message for issue in validation.issues)
+
+
+def test_v3_coordinator_replaces_same_version_checker_from_another_checkout():
+    import subprocess
+
+    script = """
+import sys
+from types import ModuleType
+foreign = ModuleType('model_preflight')
+foreign.__version__ = '0.4.0'
+foreign.__file__ = '/another-checkout/model_preflight/__init__.py'
+sys.modules['model_preflight'] = foreign
+sys.modules['model_preflight.foreign'] = ModuleType('model_preflight.foreign')
+from engine import preflight_v3
+assert preflight_v3.model_preflight.__version__.startswith('0.4.')
+assert preflight_v3.Path(preflight_v3.model_preflight.__file__).resolve() == (
+    preflight_v3._V3_SRC / 'model_preflight' / '__init__.py').resolve()
+assert 'model_preflight.foreign' not in sys.modules
+"""
+    result = subprocess.run([sys.executable, "-c", script], cwd=_PROJECT_ROOT,
+                            capture_output=True, text=True, timeout=30, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("alias", ["__main__:kernel", "staged_candidate:kernel"])
+def test_triton_configuration_alias_collision_cannot_replace_selected_values(tmp_path, alias):
+    _bind_triton_contract(tmp_path)
+    source = tmp_path / "staged_candidate.py"
+    contract, error = extract_preflight_submission(source.read_text(encoding="utf-8"))
+    assert error is None
+    contract["operators"]["scale"]["triton"]["configurations"][alias] = {"BLOCK": 64}
+    code = "PREFLIGHT_SUBMISSION = " + repr(contract) + "\n"
+    source.write_text(code, encoding="utf-8")
+    path, meta = build_v3_manifest(
+        source_path=source, code=code, node_id="collision", task_name="triton",
+        data_dir=tmp_path, run_wd=tmp_path,
+    )
+    assert path is None
+    assert any("conflicting Triton configurations" in issue for issue in meta["contract_issues"])
 
 
 def test_real_model_preflight_contract_hardware_and_bwrap_fail_closed(tmp_path: Path):
@@ -554,6 +708,8 @@ def test_impl_guideline_v3_opt_in_only(tmp_path: Path, monkeypatch: pytest.Monke
     assert len(v3_lines) > len(base_lines)
     assert any("PREFLIGHT_SUBMISSION" in line for line in v3_lines)
     assert any("google-quest-challenge" in line for line in v3_lines)
+    assert any("one selected real configuration" in line for line in v3_lines)
+    assert any("complete executable fixture" in line for line in v3_lines)
 
     # Baseline Interpreter initialization with v3 unset stays completely disabled.
     monkeypatch.delenv("LIGHTNING_PREFLIGHT_V3", raising=False)
@@ -600,17 +756,19 @@ def test_stepwise_coder_v3_opt_in_only(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.delenv("LIGHTNING_PREFLIGHT_V3", raising=False)
     base_agents = create_default_step_agents()
-    assert not any("PREFLIGHT v0.3.0" in g for ag in base_agents for g in ag.guidelines)
+    assert not any("PREFLIGHT v0.4.x" in g for ag in base_agents for g in ag.guidelines)
     meta = MetaAgent()
     base_merge_prompt = meta._build_merge_prompt("task", "preview", step_results, prompt_base, None, ctx)
     assert "PREFLIGHT_SUBMISSION" not in base_merge_prompt
 
     monkeypatch.setenv("LIGHTNING_PREFLIGHT_V3", "1")
     v3_agents = create_default_step_agents()
-    assert all(any("PREFLIGHT v0.3.0" in g for g in ag.guidelines) for ag in v3_agents)
+    assert all(any("PREFLIGHT v0.4.x" in g for g in ag.guidelines) for ag in v3_agents)
     v3_merge_prompt = meta._build_merge_prompt("task", "preview", step_results, prompt_base, None, ctx)
     assert "PREFLIGHT_SUBMISSION" in v3_merge_prompt
     assert "def train(state, context):" in v3_merge_prompt
+    assert "one selected real autotune configuration" in v3_merge_prompt
+    assert "all required forward/backward kernels" in v3_merge_prompt
 
 
 def test_build_v3_manifest_auto_hashes_local_assets_and_aliases(tmp_path: Path):

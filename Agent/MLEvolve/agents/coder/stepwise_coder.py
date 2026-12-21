@@ -349,7 +349,7 @@ class MetaAgent:
         ]
         if os.environ.get("LIGHTNING_PREFLIGHT_V3") == "1":
             prompt_instructions["Merge guidelines"].append(
-                "- MANDATORY (Preflight v0.3.0): Define a top-level pure-literal dictionary PREFLIGHT_SUBMISSION = {...} (keys: version=1, kind='pytorch'|'cpu', entrypoint='candidate:train', dependencies, resources, inputs, settings, pipeline) matching the merged hooks and def train(state, context):. Even if earlier steps omitted PREFLIGHT_SUBMISSION or top-level wrappers, you MUST faithfully synthesize PREFLIGHT_SUBMISSION and wrap execution in def train(state, context): called under if __name__ == '__main__': (keep module import free of training/IO/CUDA)."
+                "- MANDATORY (Preflight v0.4.x): Define a top-level pure-literal dictionary PREFLIGHT_SUBMISSION = {...} (keys: version=1, kind='pytorch'|'cpu'|'triton', entrypoint='candidate:train', dependencies, resources, inputs, settings, pipeline) matching the merged hooks and def train(state, context):. Even if earlier steps omitted PREFLIGHT_SUBMISSION or top-level wrappers, you MUST faithfully synthesize PREFLIGHT_SUBMISSION and wrap execution in def train(state, context): called under if __name__ == '__main__': (keep module import free of training/IO/CUDA). For Triton, preserve explicit operator/kernel references, one selected real autotune configuration and complete fixtures reaching all required forward/backward kernels and used JIT helpers; never invent target metadata, layouts or configurations. Standalone kind='triton' uses pipeline.inputs and inputs.target=None; mixed code keeps kind='pytorch' and calls the bound operators from its shared hooks."
             )
 
         prompt: Dict[str, Any] = {
@@ -448,13 +448,16 @@ def create_default_step_agents() -> List[StepAgent]:
     ]
     if v3_enabled:
         data_guidelines.append(
-            "PREFLIGHT v0.3.0: Keep module import free of file I/O, downloads, and CUDA. Expose module-level dataset(context), transform(sample, context), and collate(samples, context) (returning {'features': {...}, 'target': ...})."
+            "PREFLIGHT v0.4.x: Keep module import free of file I/O, downloads, and CUDA. Expose module-level dataset(context), transform(sample, context), and collate(samples, context) (returning {'features': {...}, 'target': ...})."
         )
         model_guidelines.append(
-            "PREFLIGHT v0.3.0: Keep module import free of CUDA calls. Expose module-level model(context), plus optimizer(model, context), forward(model, batch, context), loss(outputs, batch, context) for PyTorch OR fit(model, batch, context), predict(model, batch, context) for CPU models."
+            "PREFLIGHT v0.4.x: Keep module import free of CUDA calls. Expose module-level model(context), plus optimizer(model, context), forward(model, batch, context), loss(outputs, batch, context) for PyTorch OR fit(model, batch, context), predict(model, batch, context) for CPU models."
+        )
+        model_guidelines.append(
+            "PREFLIGHT v0.4.x: Declare Triton operators, actual representative input layouts and only kernels/JIT helpers used by the submitted path. Supply one selected real autotune configuration and a complete executable fixture for every required forward/backward path. Standalone Triton uses kind='triton', device='cuda', pipeline.inputs and inputs.target=None; mixed PyTorch keeps its hooks and invokes context['operators']. Use observed dependencies and intended GPU/toolchain metadata; never invent missing target or configuration values."
         )
         train_guidelines.append(
-            "PREFLIGHT v0.3.0: Put the complete training, validation, and submission generation logic inside def train(state, context): (reusing the shared hooks) and call it only under if __name__ == '__main__':."
+            "PREFLIGHT v0.4.x: Put the complete training, validation, and submission generation logic inside def train(state, context): (reusing the shared hooks) and call it only under if __name__ == '__main__':."
         )
     return [
         StepAgent(

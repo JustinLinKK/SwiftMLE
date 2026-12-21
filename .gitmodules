@@ -1,3 +1,7 @@
+[submodule "localml_scheduler"]
+	path = localml_scheduler
+	url = https://github.com/JustinLinKK/Impact-Aware-Single-GPU-Scheduling.git
+	branch = oct_proposed_v5_1_1
 [submodule "nn-model-preflight-checker"]
 	path = nn-model-preflight-checker
 	url = https://github.com/JustinLinKK/Staged-Training-Validation.git

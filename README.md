@@ -2,10 +2,17 @@
 
 This repository keeps two machine-learning agents under `Agent/`:
 
-The four shared components live at the repository root: `HWKD/` (Hardware
-Knowledge Database, extracted from the isolated HWKG branch),
-`nn-model-preflight-checker/`, `localml_scheduler/`, and `PerfSeer-predictor/`
-(a Git submodule pinned to its `main` branch). 
+The four shared components at the repository root are `HWKD/`, `nn-model-preflight-checker/`,
+`localml_scheduler/` and `PerfSeer-predictor/`. Initialize the pinned dependencies after checkout.
+
+```bash
+git submodule update --init --recursive
+```
+
+The [scheduler](https://github.com/JustinLinKK/Impact-Aware-Single-GPU-Scheduling/tree/oct_proposed_v5_1_1)
+and [checker](https://github.com/JustinLinKK/Staged-Training-Validation) have separate source
+repositories. Publish changes in the component repository first, then commit the updated
+submodule pointer here. Use the recorded commits for reproducible runs.
 
 The current checker uses a shared execution contract, reduced CPU workload and speculative
 static admission with four concurrent checks by default. Follow the

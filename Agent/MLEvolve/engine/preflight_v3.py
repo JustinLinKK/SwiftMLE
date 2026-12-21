@@ -1,4 +1,4 @@
-"""Contract-based Model Preflight v0.3.0 coordinator for MLEvolve."""
+"""Contract-based Model Preflight v0.4.x coordinator for MLEvolve."""
 
 from __future__ import annotations
 
@@ -21,13 +21,18 @@ _V3_SRC = _PROJECT_ROOT / "nn-model-preflight-checker" / "src"
 
 
 def _ensure_v3_on_path() -> None:
+    package_path = (_V3_SRC / "model_preflight" / "__init__.py").resolve()
+    if not package_path.is_file():
+        raise ImportError(f"Pinned model_preflight checkout is missing: {_V3_SRC}")
     src_str = str(_V3_SRC)
-    if src_str not in sys.path:
-        sys.path.insert(0, src_str)
+    if src_str in sys.path:
+        sys.path.remove(src_str)
+    sys.path.insert(0, src_str)
     existing = sys.modules.get("model_preflight")
     if existing is not None:
         version = getattr(existing, "__version__", "")
-        if not str(version).startswith("0.3."):
+        if (not str(version).startswith("0.4.")
+                or Path(getattr(existing, "__file__", "") or "").resolve() != package_path):
             for mod_name in list(sys.modules):
                 if mod_name == "model_preflight" or mod_name.startswith("model_preflight."):
                     del sys.modules[mod_name]
@@ -42,9 +47,10 @@ from model_preflight.manifest.submission import (  # noqa: E402
     current_worker_identity,
 )
 
-if not str(getattr(model_preflight, "__version__", "")).startswith("0.3."):
+if (not str(getattr(model_preflight, "__version__", "")).startswith("0.4.")
+        or Path(model_preflight.__file__).resolve() != (_V3_SRC / "model_preflight" / "__init__.py").resolve()):
     raise ImportError(
-        f"Expected model_preflight 0.3.x from {_V3_SRC}, got {model_preflight.__version__!r}"
+        f"Expected model_preflight 0.4.x from {_V3_SRC}, got {model_preflight.__version__!r}"
     )
 
 VALIDATED_STATUSES = frozenset({"PASS", "PASS_WITH_RISK"})
@@ -226,6 +232,7 @@ def _normalize_target(
     declared_target: dict[str, Any] | None,
     target_gpu_name: str | None,
     target_software: dict[str, str | None] | None,
+    requires_triton: bool = False,
 ) -> tuple[str, dict[str, Any], bool]:
     """Resolve target profile + target_environment without querying local CUDA."""
     requires_gpu = not (kind == "cpu" and device == "cpu")
@@ -239,7 +246,8 @@ def _normalize_target(
 
     target_env.setdefault("device", "cuda")
     platform = target_env.setdefault("platform", {})
-    platform.setdefault("os", "linux")
+    if not requires_triton:
+        platform.setdefault("os", "linux")
 
     gpu_dict = target_env.setdefault("gpu", {})
     raw_gpu_hint = (
@@ -249,6 +257,8 @@ def _normalize_target(
         or os.environ.get("MLEVOLVE_HWKG_HARDWARE_ID")
         or ""
     ).strip()
+    if requires_triton and raw_gpu_hint:
+        gpu_dict.setdefault("name", raw_gpu_hint)
     lowered = raw_gpu_hint.lower()
 
     if "a100" in lowered:
@@ -274,15 +284,16 @@ def _normalize_target(
         profile = "nvidia/a10_24gb"
         if raw_gpu_hint:
             gpu_dict.setdefault("name", raw_gpu_hint)
-        else:
+        elif not requires_triton:
             gpu_dict.setdefault("name", "NVIDIA A10")
 
     software = target_env.setdefault("software", {})
     if isinstance(target_software, dict):
         for key, val in target_software.items():
             software.setdefault(key, val)
-    _populate_default_software(software)
-    return profile, target_env, True
+    if not requires_triton:
+        _populate_default_software(software)
+    return "unknown" if requires_triton else profile, target_env, True
 
 
 def _populate_default_software(software: dict[str, Any]) -> None:
@@ -417,7 +428,7 @@ def build_v3_manifest(
     reduced_workload: bool = True,
     target_software: dict[str, str | None] | None = None,
 ) -> tuple[Path | None, dict[str, Any]]:
-    """Build and write a worker-bound v0.3.0 manifest without importing candidate code."""
+    """Build and write a worker-bound v0.4.x manifest without importing candidate code."""
     source_resolved = source_path.resolve()
     source_bytes = source_resolved.read_bytes()
     source_sha = hashlib.sha256(source_bytes).hexdigest()
@@ -433,6 +444,11 @@ def build_v3_manifest(
     submission = copy.deepcopy(raw_contract)
     submission.setdefault("version", 1)
     kind = str(submission.get("kind", "pytorch"))
+    operators = submission.get("operators")
+    has_triton_operators = isinstance(operators, dict) and any(
+        isinstance(operator, dict) and operator.get("backend") == "triton"
+        for operator in operators.values()
+    )
     settings = submission.setdefault("settings", {})
     if not isinstance(settings, dict):
         return None, {
@@ -447,7 +463,7 @@ def build_v3_manifest(
     for k in extra_settings:
         params.setdefault(k, settings.pop(k))
     settings["parameters"] = params
-    device = str(settings.get("device") or ("cuda" if kind == "pytorch" else "cpu"))
+    device = str(settings.get("device") or ("cuda" if kind in {"pytorch", "triton"} else "cpu"))
     settings.setdefault("device", device)
     settings.setdefault("seed", 42)
     settings.setdefault("train_batch_size", 16)
@@ -506,6 +522,37 @@ def build_v3_manifest(
             k: _rewrite_module_ref(v, default_module=module_stem, existing_modules=existing_modules)
             for k, v in submission["pipeline"].items()
         }
+    if isinstance(operators, dict):
+        for operator in operators.values():
+            if not isinstance(operator, dict):
+                continue
+            for key in ("implementation", "cpu_reference"):
+                if key in operator:
+                    operator[key] = _rewrite_module_ref(
+                        operator[key], default_module=module_stem, existing_modules=existing_modules
+                    )
+            triton = operator.get("triton")
+            if not isinstance(triton, dict):
+                continue
+            if isinstance(triton.get("kernels"), list):
+                triton["kernels"] = [
+                    _rewrite_module_ref(ref, default_module=module_stem, existing_modules=existing_modules)
+                    for ref in triton["kernels"]
+                ]
+            if isinstance(triton.get("configurations"), dict):
+                configurations = {}
+                for ref, config in triton["configurations"].items():
+                    rewritten = _rewrite_module_ref(
+                        ref, default_module=module_stem, existing_modules=existing_modules
+                    )
+                    if rewritten in configurations and configurations[rewritten] != config:
+                        return None, {
+                            "source_sha256": source_sha,
+                            "contract_issues": [f"SUB001: conflicting Triton configurations for {rewritten}"],
+                            "requires_gpu": True,
+                        }
+                    configurations[rewritten] = config
+                triton["configurations"] = configurations
 
     submission["worker"] = current_worker_identity()
     submission["paths"] = {
@@ -517,9 +564,22 @@ def build_v3_manifest(
     # Resolve dependency versions when omitted/auto; preserve explicit versions so mismatches fail setup.
     deps = submission.get("dependencies")
     if deps is None:
-        submission["dependencies"] = []
-    elif isinstance(deps, list):
-        submission["dependencies"] = [_resolve_dependency_entry(item) for item in deps]
+        deps = []
+        submission["dependencies"] = deps
+    if isinstance(deps, list):
+        required_triton = {"torch", "triton", "numpy"} if has_triton_operators else set()
+        submission["dependencies"] = [
+            dict(item) if (isinstance(item, dict)
+                           and str(item.get("name", "")).lower().replace("_", "-") in required_triton
+                           and ("version" in item and item["version"] != "auto"
+                                or not item.get("required", True)))
+            else _resolve_dependency_entry(item)
+            for item in deps
+        ]
+        declared_names = {str(item.get("name", "")).lower().replace("_", "-")
+                          for item in submission["dependencies"] if isinstance(item, dict)}
+        for name in sorted(required_triton - declared_names):
+            submission["dependencies"].append({**_resolve_dependency_entry(name), "required": True})
 
     # Resolve declared resource paths without substituting synthetic fixtures.
     resources = submission.get("resources")
@@ -561,6 +621,7 @@ def build_v3_manifest(
         declared_target=submission.get("target_environment"),
         target_gpu_name=target_gpu_name,
         target_software=target_software,
+        requires_triton=kind == "triton" or has_triton_operators,
     )
     submission["target_environment"] = target_env
     if requires_gpu and "requirements" not in submission:
@@ -576,7 +637,7 @@ def build_v3_manifest(
         "candidate": {
             "id": f"mlevolve-{safe}",
             "root": str(candidate_root),
-            "kind": kind if kind in {"pytorch", "cpu"} else "pytorch",
+            "kind": kind if kind in {"pytorch", "cpu", "triton"} else "pytorch",
         },
         "task": {"name": str(task_name or "mlevolve_task")},
         "scenarios": {
@@ -618,7 +679,7 @@ def _collect_diagnostics(update: CheckUpdate) -> list[dict[str, Any]]:
 
 
 def classify_v3_update(update: CheckUpdate) -> dict[str, Any]:
-    """Normalize a model_preflight 0.3.0 CheckUpdate into explicit separate status fields."""
+    """Normalize a model_preflight 0.4.x CheckUpdate into explicit separate status fields."""
     raw_status = str(getattr(update, "status", "") or "")
     raw_allowed = getattr(update, "admission_allowed", None)
 

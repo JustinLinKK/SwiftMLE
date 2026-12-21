@@ -39,8 +39,8 @@ Reconstruction errors belong to the integration, not to the dataset or original 
 From the framework repository root:
 
 ```bash
-git submodule update --init nn-model-preflight-checker
-python -m pip install -e ./nn-model-preflight-checker
+git submodule update --init nn-model-preflight-checker localml_scheduler
+python -m pip install -e './nn-model-preflight-checker[triton]'
 python -c 'import model_preflight; print(model_preflight.__version__)'
 ```
 
@@ -48,11 +48,28 @@ The gitlink pins an exact commit; `branch = main` alone does not update it. The 
 `https://github.com/JustinLinKK/Staged-Training-Validation.git`. Keep an existing legacy
 `Preflight_checker` checkout on the same commit while migrating consumers to the canonical path.
 
-Use the intended execution interpreter and pinned dependencies. Startup requires Linux/WSL2,
-bubblewrap and working user namespaces. Stage assets locally before checking; runtime network
-access is disabled. A failed isolation setup must not fall back to importing generated code in
-the agent process. Verify installation with the checker's `examples/shared_startup/prepare.py`
-and its generated manifest; that synthetic example is an installation check, not experiment data.
+The MLEvolve coordinator loads the pinned 0.4.x checkout. Omit the `[triton]` extra on workers
+that only check ordinary PyTorch or CPU jobs. On Linux or WSL2 the checker defaults to a
+separate CPU worker using `process_sandbox`. Set `MODEL_PREFLIGHT_ISOLATION=bubblewrap` to
+require namespace isolation on workers with `bwrap` and working user namespaces. Stage assets
+locally and keep candidate imports inside the worker.
+
+## Prepare explicit Triton operators
+
+Use `kind: pytorch` for mixed training and `kind: triton` for standalone kernels.
+The [operator contract](https://github.com/JustinLinKK/Staged-Training-Validation/blob/main/docs/triton.md)
+describes the input hook, reference, gradients and supported operations. Declare the intended GPU
+and toolchain independently of the CPU checking environment.
+
+| Before submission | Who supplies the evidence |
+| --- | --- |
+| Required Torch, Triton and NumPy versions | MLEvolve fills missing entries from installed package metadata. Explicit mismatches and unavailable packages remain visible. |
+| One real configuration per autotuned kernel | The agent selects the intended launch parameters in `triton.configurations`. The CPU worker never benchmarks alternatives. |
+| Kernel and helper coverage | The agent lists the functions required by the operator and provides inputs that reach them. Review unused declarations against the source. A required path without execution evidence stays inconclusive. |
+
+The coordinator resolves references to the staged source before hashing. A direct checker
+call still requires a complete manifest. Keep the original result when retrying a corrected
+contract and record its new hash. Use the same 300-second request budget.
 
 ## Generate a shared contract
 
