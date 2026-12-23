@@ -399,7 +399,11 @@ def _normalize_tensor_shapes(inputs_cfg: Any) -> None:
     features = inputs_cfg.get("features")
     if isinstance(features, dict):
         for name, spec in features.items():
-            if isinstance(spec, dict) and "shape" in spec:
+            if not isinstance(spec, dict):
+                continue
+            if spec.get("dtype") == "str":
+                spec["dtype"] = "string"
+            if "shape" in spec:
                 norm = _normalize_tensor_shape_spec(spec["shape"])
                 if (
                     name in _DYNAMIC_SEQ_FEATURES
@@ -411,8 +415,11 @@ def _normalize_tensor_shapes(inputs_cfg: Any) -> None:
                     norm[1] = None
                 spec["shape"] = norm
     target = inputs_cfg.get("target")
-    if isinstance(target, dict) and "shape" in target:
-        target["shape"] = _normalize_tensor_shape_spec(target["shape"])
+    if isinstance(target, dict):
+        if target.get("dtype") == "str":
+            target["dtype"] = "string"
+        if "shape" in target:
+            target["shape"] = _normalize_tensor_shape_spec(target["shape"])
 
 
 def build_v3_manifest(

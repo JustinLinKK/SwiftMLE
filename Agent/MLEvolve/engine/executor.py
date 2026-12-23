@@ -483,8 +483,8 @@ class Interpreter:
                 ):
                     target_gpu_hint = os.environ.get("LIGHTNING_TARGET_GPU_NAME", "").upper()
                     default_gpu_mib = "10000" if ("A100" in target_gpu_hint or "H100" in target_gpu_hint or "B200" in target_gpu_hint) else "6000"
-                    os.environ.setdefault("LIGHTNING_V511_OPAQUE_GPU_MIB", default_gpu_mib)
-                    os.environ.setdefault("LIGHTNING_V511_OPAQUE_HOST_MIB", "8192")
+                    os.environ["LIGHTNING_V511_OPAQUE_GPU_MIB"] = default_gpu_mib
+                    os.environ["LIGHTNING_V511_OPAQUE_HOST_MIB"] = "8192"
                 from localml_scheduler.scheduler.hardware_concurrency import LEGACY_CEILING
                 # The shared agent setting is a physical ceiling. The
                 # controller owns N within its A10G range.

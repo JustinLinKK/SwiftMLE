@@ -655,6 +655,17 @@ The memory of previous solutions used to improve performance is provided below:
             has_csv_submission = (
                 self.cfg.workspace_dir / "submission" / f"submission_{node.id}.csv"
             ).is_file()
+            if exec_result.exc_type is not None and not has_csv_submission:
+                non_empty = [line.strip() for line in (node.term_out or "").splitlines() if line.strip()]
+                tail = "\n".join(non_empty[-15:])[:1500]
+                node.is_buggy = True
+                node.metric = WorstMetricValue()
+                node.analysis = (
+                    f"Execution failed with {exec_result.exc_type} and produced no submission file.\n"
+                    f"Output tail:\n{tail}"
+                )
+                logger.info(f"[parse] node {node.id}: FAIL (fast-path, exc_type={exec_result.exc_type}) | metric=None")
+                return node
             submission_format_valid = _check_submission_format(
                 self.cfg, node, self.acfg.check_format
             )
@@ -1183,10 +1194,16 @@ The memory of previous solutions used to improve performance is provided below:
     ) -> None:
         """Undo an unstarted candidate so it cannot enter the search journal."""
         parent = candidate.parent
-        parent.children.discard(candidate)
-        parent.sub_expected_child_count()
-        if parent.stage == "draft":
-            parent.lock = False
+        if parent is not None:
+            parent.children.discard(candidate)
+            parent.sub_expected_child_count()
+            cur = parent
+            while cur is not None:
+                if cur.stage == "draft" and cur.lock:
+                    cur.lock = False
+                    logger.info(f"Draft node {cur.id} is unlocked after discard.")
+                cur = cur.parent
+        candidate.lock = False
 
     def finalize_candidate(
         self, candidate: MCTSNode, exec_result: ExecutionResult,

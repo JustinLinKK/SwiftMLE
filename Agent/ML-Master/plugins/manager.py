@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import os
 import hashlib
+import os
 from pathlib import Path
+import re
 import threading
 from typing import Any, Callable
 
@@ -22,11 +23,30 @@ class PluginManager:
             raise ValueError(f"Unknown Lightning plugins: {', '.join(sorted(unknown))}")
         self._scheduler: Any = None
         self._scheduler_init_lock = threading.Lock()
+        self._preflight_v3: Any = None
+        self._preflight_v3_lock = threading.Lock()
         self._predictor: Any = None
         self._a10g_predictor: Any = None
         self._predictor_init_lock = threading.Lock()
         self._prepared_lock = threading.Lock()
         self._prepared: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    def _ensure_preflight_v3(self) -> Any:
+        with self._preflight_v3_lock:
+            if self._preflight_v3 is not None:
+                return self._preflight_v3
+            from .preflight import load_preflight_v3_module
+
+            preflight_v3 = load_preflight_v3_module()
+            max_workers = int(os.environ.get("LIGHTNING_PREFLIGHT_MAX_WORKERS", "4"))
+            cpu_timeout = int(os.environ.get("LIGHTNING_PREFLIGHT_CPU_TIMEOUT_SECONDS", "300"))
+            reduced = os.environ.get("LIGHTNING_PREFLIGHT_REDUCED_WORKLOAD", "1") != "0"
+            self._preflight_v3 = preflight_v3.PreflightV3Coordinator(
+                max_workers=max_workers,
+                cpu_timeout_seconds=cpu_timeout,
+                reduced_workload=reduced,
+            )
+            return self._preflight_v3
 
     def enrich_task(self, description: Any) -> Any:
         if "hwkd" not in self.enabled:
@@ -52,6 +72,14 @@ class PluginManager:
 
     def preflight_guidance(self) -> list[str] | None:
         guidance_only = os.environ.get("LIGHTNING_PREFLIGHT_GUIDANCE_ONLY") == "1"
+        if os.environ.get("LIGHTNING_PREFLIGHT_V3") == "1" and (
+            guidance_only or "preflight" in self.enabled
+        ):
+            from .preflight import preflight_v3_guidance
+            from .scheduler import _task_key_from_data_dir
+
+            task_key = _task_key_from_data_dir(getattr(self.cfg, "data_dir", ""))
+            return preflight_v3_guidance(task_key)
         if (
             (not guidance_only and (
                 "preflight" not in self.enabled
@@ -176,7 +204,8 @@ class PluginManager:
         default_execute: Callable[[], Any],
     ) -> Any:
         static_report = None
-        if "preflight" in self.enabled:
+        v3_enabled = "preflight" in self.enabled and os.environ.get("LIGHTNING_PREFLIGHT_V3") == "1"
+        if "preflight" in self.enabled and not v3_enabled:
             from .preflight import PreflightPlugin
 
             outcome = PreflightPlugin(
@@ -215,9 +244,75 @@ class PluginManager:
                 if self._scheduler is None:
                     from .scheduler import SchedulerPlugin
 
-                    self._scheduler = SchedulerPlugin(self.cfg)
+                    self._scheduler = SchedulerPlugin(
+                        self.cfg, hwkd_enabled=("hwkd" in self.enabled)
+                    )
                 scheduler = self._scheduler
-            result = scheduler.execute(code, node_id, **handoff)
+            preflight_v3 = self._ensure_preflight_v3() if v3_enabled else None
+            result = scheduler.execute(code, node_id, **handoff, preflight_v3=preflight_v3)
+        elif v3_enabled:
+            from interpreter.interpreter_parallel import ExecutionResult, Interpreter
+            from .preflight import write_v3_decision
+            from .scheduler import _link_candidate_input, _task_key_from_data_dir
+
+            workspace = Path(self.cfg.workspace_dir).resolve()
+            run_wd = workspace
+            safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", str(node_id))
+            source_dir = workspace / "working" / "preflight_sources" / safe_id
+            source_dir.mkdir(parents=True, exist_ok=True)
+            if (workspace / "input").is_dir():
+                _link_candidate_input(source_dir, workspace)
+            source = source_dir / "runfile.py"
+            submitted_source = Interpreter.replace_submission_name(code, node_id)
+            source.write_text(submitted_source, encoding="utf-8")
+            coord = self._ensure_preflight_v3()
+            v3_handle = coord.submit_candidate(
+                node_id=str(node_id),
+                source_path=source,
+                code=submitted_source,
+                task_name=_task_key_from_data_dir(getattr(self.cfg, "data_dir", "")),
+                data_dir=Path(str(getattr(self.cfg, "data_dir", "") or run_wd / "input")),
+                run_wd=run_wd,
+                target_gpu_name=os.environ.get("LIGHTNING_TARGET_GPU_NAME") or None,
+            )
+            try:
+                v3_cur = v3_handle.poll()
+                if not v3_cur.get("admission_allowed"):
+                    v3_handle.cancel("initial_rejected")
+                    decision_path = write_v3_decision(
+                        run_wd=run_wd,
+                        node_id=node_id,
+                        decision=v3_cur,
+                        execution_status="not_started",
+                    )
+                    return ExecutionResult(
+                        term_out=[
+                            f"Preflight v3 rejected candidate ({v3_cur.get('checker_status')}): {decision_path}",
+                            *(item.get("message", "") for item in (v3_cur.get("diagnostics") or [])),
+                        ],
+                        exec_time=0.0,
+                        exc_type="PreflightRejected",
+                        exc_info={
+                            "checker_status": v3_cur.get("checker_status"),
+                            "admission_allowed": False,
+                            "provisional": False,
+                            "execution_status": "not_started",
+                            "scheduler_started": False,
+                            "report_path": str(decision_path),
+                        },
+                        exc_stack=[],
+                    )
+                result = default_execute()
+                final_decision = v3_handle.poll()
+                write_v3_decision(
+                    run_wd=run_wd,
+                    node_id=node_id,
+                    decision=final_decision,
+                    execution_status="completed" if getattr(result, "exc_type", None) is None else "failed",
+                )
+            finally:
+                v3_handle.cancel("execution_finished")
+                coord.release_handle(str(node_id), v3_handle.source_sha256)
         else:
             result = default_execute()
         if static_report and static_report.get("warnings"):
@@ -227,3 +322,6 @@ class PluginManager:
     def close(self) -> None:
         if self._scheduler is not None:
             self._scheduler.close()
+        if self._preflight_v3 is not None:
+            self._preflight_v3.close()
+            self._preflight_v3 = None
