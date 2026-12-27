@@ -485,11 +485,18 @@ class Interpreter:
                     default_gpu_mib = "10000" if ("A100" in target_gpu_hint or "H100" in target_gpu_hint or "B200" in target_gpu_hint) else "6000"
                     os.environ["LIGHTNING_V511_OPAQUE_GPU_MIB"] = default_gpu_mib
                     os.environ["LIGHTNING_V511_OPAQUE_HOST_MIB"] = "8192"
-                from localml_scheduler.scheduler.hardware_concurrency import LEGACY_CEILING
-                # The shared agent setting is a physical ceiling. The
-                # controller owns N within its A10G range.
-                settings.gpu_scheduler.parallel_job_cap = min(
-                    self.max_parallel_run, LEGACY_CEILING)
+                cap_env = os.environ.get("LIGHTNING_V511_PARALLEL_CAP", "").strip()
+                if cap_env:
+                    parallel_cap = int(cap_env)
+                    if parallel_cap < 1:
+                        raise ValueError("LIGHTNING_V511_PARALLEL_CAP must be >= 1")
+                    settings.gpu_scheduler.parallel_job_cap = parallel_cap
+                else:
+                    from localml_scheduler.scheduler.hardware_concurrency import LEGACY_CEILING
+                    # The shared agent setting is a physical ceiling. The
+                    # controller owns N within its A10G range.
+                    settings.gpu_scheduler.parallel_job_cap = min(
+                        self.max_parallel_run, LEGACY_CEILING)
             elif campaign_id:
                 raise ValueError("v5.1.1 campaign ID requires adaptive_fifo_v511 decision mode")
             packing_backend = os.environ.get("LIGHTNING_SCHEDULER_PACKING_BACKEND", "").strip()

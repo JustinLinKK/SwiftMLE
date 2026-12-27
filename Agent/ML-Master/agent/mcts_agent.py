@@ -26,6 +26,29 @@ import json
 import uuid
 
 logger = logging.getLogger("ml-master")
+
+
+def _summarize_preflight_rejection(exec_result: ExecutionResult) -> str:
+    """Extract concise non-informational diagnostic lines from a preflight rejection."""
+    raw_lines = [line.strip() for line in (exec_result.term_out or []) if isinstance(line, str) and line.strip()]
+    filtered: list[str] = []
+    seen: set[str] = set()
+    for line in raw_lines:
+        if line.startswith("Preflight v3 rejected candidate"):
+            continue
+        if (
+            "availability checks alone do not establish a CPU startup defect" in line
+            or "CUDA execution remains untested" in line
+        ):
+            continue
+        if line not in seen:
+            seen.add(line)
+            filtered.append(line)
+    if filtered:
+        return " | ".join(filtered[:3])[:400]
+    if raw_lines:
+        return " | ".join(raw_lines[-2:])[:400]
+    return exec_result.exc_type or "PreflightRejected"
 _hardware_audit_context = ContextVar("mlmaster_hardware_audit", default=None)
 _REVIEW_SUBMISSION_CONTRACT = (
     "Judge submission completeness using the actual supplied test data and sample submission. "
@@ -1190,12 +1213,14 @@ The memory of previous solutions used to improve performance is provided below:
         return exec_callback(candidate.code, candidate.id, True)
 
     def discard_candidate(
-        self, candidate: MCTSNode, _exec_result: ExecutionResult,
+        self, candidate: MCTSNode, exec_result: ExecutionResult,
     ) -> None:
         """Undo an unstarted candidate so it cannot enter the search journal."""
+        reason = _summarize_preflight_rejection(exec_result)
         parent = candidate.parent
         if parent is not None:
             parent.children.discard(candidate)
+            parent.record_preflight_rejection(getattr(candidate, "plan", None), reason)
             parent.sub_expected_child_count()
             cur = parent
             while cur is not None:
@@ -1204,6 +1229,7 @@ The memory of previous solutions used to improve performance is provided below:
                     logger.info(f"Draft node {cur.id} is unlocked after discard.")
                 cur = cur.parent
         candidate.lock = False
+        logger.info("Discarded unexecuted preflight node %s without journal entry (reason: %s)", candidate.id, reason)
 
     def finalize_candidate(
         self, candidate: MCTSNode, exec_result: ExecutionResult,

@@ -1660,3 +1660,141 @@ def test_sqlite_store_submit_job_assigns_unique_queue_sequences_concurrently(tmp
     with ThreadPoolExecutor(max_workers=6) as pool:
         seqs = list(pool.map(_submit, range(12)))
     assert sorted(seqs) == list(range(1, 13))
+
+
+def test_mlevolve_executor_honors_v511_parallel_cap(tmp_path: Path, monkeypatch):
+    import threading
+    from engine.executor import Interpreter
+
+    captured = {}
+
+    class _FakeClient:
+        def __init__(self, settings):
+            captured["settings"] = settings
+
+        def scheduler_service_active(self):
+            return True
+
+    import localml_scheduler.client as _client_mod
+    monkeypatch.setattr(_client_mod, "SchedulerClient", _FakeClient)
+
+    cfg = SimpleNamespace(
+        workspace_dir=tmp_path,
+        data_dir=tmp_path,
+        exp_name="cap-test",
+        exec=SimpleNamespace(max_parallel_run=5, timeout=600),
+    )
+    ex = Interpreter.__new__(Interpreter)
+    ex.cfg = cfg
+    ex.working_dir = tmp_path
+    ex.max_parallel_run = 5
+    ex.timeout = 600
+    ex.predictor_enabled = False
+    ex.hwkd_enabled = False
+    ex._scheduler_lock = threading.Lock()
+    ex._scheduler_client = None
+    ex._scheduler_service = None
+
+    monkeypatch.setenv("LIGHTNING_SCHEDULER_DECISION_MODE", "adaptive_fifo_v511")
+    monkeypatch.setenv("LIGHTNING_V511_CAMPAIGN_ID", "cap-test-camp")
+    monkeypatch.setenv("LIGHTNING_V511_PARALLEL_CAP", "3")
+    monkeypatch.setenv("LIGHTNING_V511_PAIRED_TRAINING_EVIDENCE", "")
+    monkeypatch.setenv("LIGHTNING_V511_OPAQUE_GPU_MIB", "")
+    monkeypatch.setenv("LIGHTNING_V511_OPAQUE_HOST_MIB", "")
+    monkeypatch.setenv("LIGHTNING_SCHEDULER_PACKING_BACKEND", "")
+    monkeypatch.setenv("LIGHTNING_TARGET_GPU_NAME", "NVIDIA A10")
+    ex._ensure_scheduler_client()
+    assert captured["settings"].gpu_scheduler.parallel_job_cap == 3
+
+    ex._scheduler_client = None
+    monkeypatch.setenv("LIGHTNING_V511_PARALLEL_CAP", "")
+    ex._ensure_scheduler_client()
+    assert captured["settings"].gpu_scheduler.parallel_job_cap == 5
+
+
+def test_impl_guideline_v3_covers_all_eight_tasks(tmp_path: Path, monkeypatch):
+    import time
+    from agents.prompts.impl_guideline import get_impl_guideline_from_agent
+
+    monkeypatch.setenv("LIGHTNING_PREFLIGHT_V3", "1")
+    monkeypatch.setenv("LIGHTNING_PLUGINS", "preflight")
+    tasks = {
+        "petfinder-pawpularity-score": "./input/train",
+        "cassava-leaf-disease-classification": "num_classes: 5",
+        "uw-madison-gi-tract-image-segmentation": "multilabel",
+        "seti-breakthrough-listen": "./input/train_labels.csv",
+        "freesound-audio-tagging-2019": "./input/FSDKaggle2019.audio_train_curated",
+        "google-quest-challenge": "['batch', 30]",
+        "chaii-hindi-and-tamil-question-answering": "num_classes: <max_seq_len>",
+        "detecting-insults-in-social-commentary": "./input/sample_submission_null.csv",
+    }
+    for task_id, expected_marker in tasks.items():
+        agent = SimpleNamespace(
+            acfg=SimpleNamespace(time_limit=3600, steps=50, expose_prediction=False, k_fold_validation=0),
+            cfg=SimpleNamespace(
+                exec=SimpleNamespace(timeout=600),
+                pretrain_model_dir="",
+                data_dir=str(tmp_path / task_id / "prepared" / "public"),
+            ),
+            start_time=time.time(),
+            current_step=0,
+            journal=None,
+        )
+        lines = get_impl_guideline_from_agent(agent)["Implementation guideline"]
+        joined = "\n".join(lines)
+        assert "num_classes" in joined
+        assert "validation_metric(predictions, batch, context)" in joined
+        assert "SUB004" in joined
+        assert f"For {task_id}," in joined, f"Missing task line for {task_id}"
+        assert expected_marker in joined, f"Missing {expected_marker!r} for {task_id}"
+
+
+def test_discard_deferred_candidate_records_bounded_preflight_feedback():
+    import threading
+    from engine.agent_search import AgentSearch
+    from engine.executor import ExecutionResult
+    from engine.search_node import Journal
+
+    journal = Journal()
+    parent = SearchNode(parent=None, plan="parent plan", code="x=1", stage="draft")
+    parent.is_buggy = False
+    parent.visits = 1
+    parent.total_reward = 0.5
+    agent = AgentSearch.__new__(AgentSearch)
+    agent.journal = journal
+    agent._preflight_attempts_lock = threading.Lock()
+    agent._preflight_attempts = {}
+
+    for idx in range(10):
+        child = SearchNode(parent=parent, plan=f"try deepset squad2 #{idx}", code="y=2", stage="improve")
+        child.pending_execution = True
+        parent.add_expected_child_count()
+        rejected = ExecutionResult(
+            term_out=[
+                "Preflight v3 rejected candidate (FAIL): /tmp/decision_v3.json",
+                "availability checks alone do not establish a CPU startup defect; CUDA execution remains untested",
+                f"dataset raised ValueError: `tiktoken` is required to read a `tiktoken` file (#{idx}).",
+                f"dataset raised ValueError: `tiktoken` is required to read a `tiktoken` file (#{idx}).",
+            ],
+            exec_time=0.0,
+            exc_type="PreflightRejected",
+            exc_info={"scheduler_started": False},
+            exc_stack=[],
+        )
+        agent.discard_deferred_candidate(child, rejected)
+
+    assert len(parent.children) == 0
+    assert len(journal.nodes) == 0
+    assert len(parent.preflight_rejection_notes) == 8
+    mem = parent.fetch_child_memory()
+    assert "8 preflight rejected" in mem
+    assert "tiktoken" in mem
+    assert "#9" in mem
+    assert "#0" not in mem
+    assert "availability checks alone do not establish" not in mem
+    assert "Preflight v3 rejected candidate" not in mem
+    from utils.serialize import dumps_json
+    import json as _json
+    journal.append(parent)
+    serialized = _json.loads(dumps_json(journal))
+    assert len(serialized["nodes"][0]["preflight_rejection_notes"]) == 8

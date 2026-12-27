@@ -45,6 +45,7 @@ class SearchNode(DataClassJsonMixin):
     preflight_admission_allowed: bool | None = field(default=None, kw_only=True)
     preflight_execution_status: str | None = field(default=None, kw_only=True)
     preflight_provisional: bool | None = field(default=None, kw_only=True)
+    preflight_rejection_notes: list[str] = field(default_factory=list, kw_only=True)
 
     # ---- evaluation ----
     analysis: str = field(default=None, kw_only=True)  # type: ignore
@@ -207,6 +208,21 @@ class SearchNode(DataClassJsonMixin):
     def num_children(self):
         return len(self.children)
 
+    def record_preflight_rejection(self, plan: str | None, reason: str, max_notes: int = 8) -> None:
+        """Record a bounded preflight-rejection note without changing children or journal."""
+        clean_reason = " ".join(str(reason or "").split())[:400] or "PreflightRejected"
+        parts = []
+        clean_plan = " ".join(str(plan or "").split())[:240]
+        if clean_plan:
+            parts.append(f"Design (rejected before GPU start by preflight): {clean_plan}")
+        parts.append(f"Preflight Error: {clean_reason}")
+        parts.append("Insight: Do NOT repeat this failing library/tokenizer/model/shape; fix the root cause or pick a different approach.")
+        note = "\n".join(parts)
+        with self.child_count_lock:
+            self.preflight_rejection_notes.append(note)
+            if len(self.preflight_rejection_notes) > max_notes:
+                self.preflight_rejection_notes = self.preflight_rejection_notes[-max_notes:]
+
     def fetch_child_memory(self, include_code=False):
         """Build memory string from children for the model (include draft nodes; optionally include code diff)."""
         logger.info("fetch_child_memory")
@@ -215,6 +231,7 @@ class SearchNode(DataClassJsonMixin):
         with self.child_count_lock:
             candidates = [n for n in self.children
                           if n.is_buggy is not None or n.stage == "draft"]
+            rejection_notes = list(self.preflight_rejection_notes)
 
         # The metric direction is carried by MetricValue.maximize. Without it a
         # minimize metric (RMSE, MAE, logloss) is ranked backwards and the model
@@ -265,6 +282,9 @@ class SearchNode(DataClassJsonMixin):
 
             summary.append(summary_part)
 
+        for r_idx, note in enumerate(rejection_notes, 1):
+            summary.append(f"Preflight-Rejected Attempt #{r_idx}:\n{note}\n")
+
         if len(summary) == 0:
             summary.append("")
         else:
@@ -285,6 +305,8 @@ class SearchNode(DataClassJsonMixin):
                     stats_parts.append(f"{len(successful)} successful (best: {best_metric:.4f})")
                 else:
                     stats_parts.append(f"0 successful (all failed or buggy)")
+            if rejection_notes:
+                stats_parts.append(f"{len(rejection_notes)} preflight rejected")
 
             stats = f"Summary: {total_attempts} total attempts - " + ", ".join(stats_parts)
             summary.insert(0, stats + "\n")

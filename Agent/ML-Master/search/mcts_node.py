@@ -27,6 +27,7 @@ class MCTSNode(Node):
     child_count_lock: bool = threading.Lock()
     expected_child_count: int = field(default=0, kw_only=True)
     finish_time: str = field(default=None, kw_only=True)
+    preflight_rejection_notes: list[str] = field(default_factory=list, kw_only=True)
 
 
     def __post_init__(self):
@@ -103,10 +104,28 @@ class MCTSNode(Node):
     def num_children(self):
         return len(self.children)
 
+    def record_preflight_rejection(self, plan: str | None, reason: str, max_notes: int = 8) -> None:
+        """Record a bounded preflight-rejection note without changing children or journal."""
+        clean_reason = " ".join(str(reason or "").split())[:400] or "PreflightRejected"
+        parts = []
+        clean_plan = " ".join(str(plan or "").split())[:240]
+        if clean_plan:
+            parts.append(f"Design (rejected before GPU start by preflight): {clean_plan}")
+        parts.append(f"Preflight Error: {clean_reason}")
+        parts.append("Insight: Do NOT repeat this failing library/tokenizer/model/shape; fix the root cause or pick a different approach.")
+        note = "\n".join(parts)
+        with self.child_count_lock:
+            self.preflight_rejection_notes.append(note)
+            if len(self.preflight_rejection_notes) > max_notes:
+                self.preflight_rejection_notes = self.preflight_rejection_notes[-max_notes:]
+
     def fetch_child_memory(self, include_code=False):
         logger.info("fetch_child_memory")
         summary = []
-        for n in self.children:
+        with self.child_count_lock:
+            children_snapshot = list(self.children)
+            rejection_notes = list(self.preflight_rejection_notes)
+        for n in children_snapshot:
             if n.is_buggy is not None:
                 summary_part = f"Design: {n.plan}\n"
                 if include_code:
@@ -120,6 +139,8 @@ class MCTSNode(Node):
                     if n.metric:
                         summary_part += f"Validation Metric: {n.metric.value}\n"
                 summary.append(summary_part)
+        for r_idx, note in enumerate(rejection_notes, 1):
+            summary.append(f"Preflight-Rejected Attempt #{r_idx}:\n{note}\n")
         if len(summary) == 0:
             summary.append("There is no previous memory")
         return "\n-------------------------------\n".join(summary)

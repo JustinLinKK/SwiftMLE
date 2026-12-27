@@ -27,6 +27,29 @@ from utils.data_preview import clean_task_desc
 logger = logging.getLogger("MLEvolve")
 
 
+def _summarize_preflight_rejection(exe_res: ExecutionResult) -> str:
+    """Extract concise non-informational diagnostic lines from a preflight rejection."""
+    raw_lines = [line.strip() for line in (exe_res.term_out or []) if isinstance(line, str) and line.strip()]
+    filtered: list[str] = []
+    seen: set[str] = set()
+    for line in raw_lines:
+        if line.startswith("Preflight v3 rejected candidate"):
+            continue
+        if (
+            "availability checks alone do not establish a CPU startup defect" in line
+            or "CUDA execution remains untested" in line
+        ):
+            continue
+        if line not in seen:
+            seen.add(line)
+            filtered.append(line)
+    if filtered:
+        return " | ".join(filtered[:3])[:400]
+    if raw_lines:
+        return " | ".join(raw_lines[-2:])[:400]
+    return exe_res.exc_type or "PreflightRejected"
+
+
 ExecCallbackType = Callable[[str, bool], ExecutionResult]
 
 class AgentSearch:
@@ -398,14 +421,16 @@ class AgentSearch:
         if attempt is not None:
             attempt.discard_if_pending()
         parent = node.parent
+        reason = _summarize_preflight_rejection(exe_res)
         if parent is not None:
             with parent.child_count_lock:
                 parent.children.discard(node)
+            parent.record_preflight_rejection(getattr(node, "plan", None), reason)
             evaluation.backpropagate(node=parent, value=0, add_to_tree=False)
             parent.sub_expected_child_count()
         node.pending_execution = False
         node.lock = False
-        logger.info("Discarded unexecuted preflight node %s without journal entry", node.id)
+        logger.info("Discarded unexecuted preflight node %s without journal entry (reason: %s)", node.id, reason)
 
     def finalize_deferred_node(self, node: SearchNode, exe_res: ExecutionResult) -> SearchNode:
         """Review a terminal candidate and publish its evaluated search node."""

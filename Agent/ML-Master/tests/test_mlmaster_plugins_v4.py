@@ -575,6 +575,66 @@ if __name__ == '__main__':
         finally:
             pm.close()
 
+    def test_preflight_v3_guidance_covers_all_eight_tasks(self) -> None:
+        from plugins.preflight import preflight_v3_guidance
+
+        tasks = {
+            "petfinder-pawpularity-score": "./input/train",
+            "cassava-leaf-disease-classification": "num_classes: 5",
+            "uw-madison-gi-tract-image-segmentation": "multilabel",
+            "seti-breakthrough-listen": "./input/train_labels.csv",
+            "freesound-audio-tagging-2019": "./input/FSDKaggle2019.audio_train_curated",
+            "google-quest-challenge": "['batch', 30]",
+            "chaii-hindi-and-tamil-question-answering": "num_classes: <max_seq_len>",
+            "detecting-insults-in-social-commentary": "./input/sample_submission_null.csv",
+        }
+        for task_id, expected_marker in tasks.items():
+            joined = "\n".join(preflight_v3_guidance(task_id))
+            self.assertIn("num_classes", joined)
+            self.assertIn("validation_metric(predictions, batch, context)", joined)
+            self.assertIn("SUB004", joined)
+            self.assertIn(f"For {task_id},", joined)
+            self.assertIn(expected_marker, joined)
+
+    def test_mcts_discard_candidate_records_preflight_rejection_feedback(self) -> None:
+        from agent.mcts_agent import MCTSAgent
+        from interpreter.interpreter_parallel import ExecutionResult
+        from search.mcts_node import MCTSNode
+
+        root = MCTSNode(stage="root", code="")
+        draft = MCTSNode(parent=root, stage="draft", plan="d", code="c")
+        draft.step = 1
+        draft.is_buggy = False
+        draft.lock = True
+        root.children.add(draft)
+
+        child = MCTSNode(parent=draft, stage="improve", plan="try squad2", code="cg")
+        draft.children.add(child)
+        draft.add_expected_child_count()
+
+        agent = MCTSAgent.__new__(MCTSAgent)
+        rejected = ExecutionResult(
+            term_out=[
+                "Preflight v3 rejected candidate (FAIL): /tmp/decision_v3.json",
+                "availability checks alone do not establish a CPU startup defect; CUDA execution remains untested",
+                "dataset raised ValueError: `tiktoken` is required to read a `tiktoken` file.",
+            ],
+            exec_time=0.0,
+            exc_type="PreflightRejected",
+            exc_info={"scheduler_started": False},
+            exc_stack=[],
+        )
+        agent.discard_candidate(child, rejected)
+
+        self.assertNotIn(child, draft.children)
+        self.assertFalse(draft.lock)
+        mem = draft.fetch_child_memory()
+        self.assertIn("Preflight-Rejected Attempt #1:", mem)
+        self.assertIn("tiktoken", mem)
+        self.assertNotIn("availability checks alone do not establish", mem)
+        self.assertNotIn("Preflight v3 rejected candidate", mem)
+        self.assertNotIn("There is no previous memory", mem)
+
 
 if __name__ == "__main__":
     unittest.main()
