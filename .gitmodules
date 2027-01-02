@@ -17,4 +17,4 @@
 [submodule "HWKD"]
 	path = HWKD
 	url = git@github.com:AYPatrL04/MLEvolve.git
-	branch = hwkd-only
+	branch = fix/hwkd-cuda-device-routing
