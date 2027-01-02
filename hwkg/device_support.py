@@ -8,18 +8,32 @@ AMP_TRIAL = 'feat:runtime_amp_trial'
 FUSED_TRIAL = 'feat:runtime_fused_adamw_trial'
 
 
+def _gfx_target(device):
+    """Recognize a ROCm target, including optional feature suffixes."""
+    value = getattr(device, 'gcnArchName', None)
+    if isinstance(value, str):
+        match = re.fullmatch(r'(gfx[0-9a-f]+)(?::[^\s]*)?', value)
+        if match:
+            return match[1]
+    return None
+
+
 def backend(device, runtime=None):
     runtime = runtime or {}
-    if runtime.get('hip') or getattr(device, 'gcnArchName', None):
+    if runtime.get('hip') or _gfx_target(device):
         return 'rocm'
     return runtime.get('backend', 'cuda')
 
 
 def architecture(device):
-    gfx = getattr(device, 'gcnArchName', '')
-    if gfx:
-        match = re.fullmatch(r'(gfx[0-9a-f]+)(?::[^\s]*)?', gfx)
-        return match[1] if match else 'unknown'
+    target = _gfx_target(device)
+    if target:
+        return target
+    # Some CUDA PyTorch builds expose the device name through gcnArchName.
+    # Keep unrecognized target strings distinct from that exact alias.
+    raw = getattr(device, 'gcnArchName', None)
+    if raw and raw != getattr(device, 'name', None):
+        return 'unknown'
     major, minor = getattr(device, 'major', None), getattr(device, 'minor', None)
     return f'sm_{major}{minor}' if type(major) is int and type(minor) is int else 'unknown'
 

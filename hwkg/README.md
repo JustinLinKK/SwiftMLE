@@ -42,6 +42,12 @@ match the single visible GPU's identity, architecture and per-GPU memory. CUDA
 uses `sm_*`; ROCm uses its HIP/`gfx` identity. Multi-GPU platform entries describe
 one visible member; the component does not launch distributed training.
 
+Some CUDA builds of PyTorch return the GPU name in `gcnArchName`. HWKD
+uses the numeric compute capability in that case. A real `gfx` target or
+HIP runtime still indicates ROCm. This corrects the identity supplied to
+the advice policy. GPU execution, speed and model quality with this change
+remain unverified.
+
 Advice intersects graph edges with installed runtime capabilities. Native BF16
 requires the relevant hardware/runtime checks; FP16 requires AMP and GradScaler;
 fused AdamW requires its API and backend-kernel eligibility. Unsupported choices
