@@ -4,6 +4,8 @@
 
 - Default agents are `MLEvolve` and `ML-Master`
 
+- The project home directory is `pxie1:/data3/yufan/SwiftMLE`. All contents must be stored there, except experimental results, which also require a local copy.
+
 - All experiments must be done on single GPU (either A100 or A10)
 
     - A10 should be applied using `kubectl` on Nautilus with strictly `16` CPU cores.
@@ -11,6 +13,16 @@
     - All experiments should be done in container `downeyflyfan/downeyflyfan-default-docker:latest`.
 
 - Each experiment must contain exactly 50 nodes, including buggy nodes. 
+
+- Must continuously monitor the A100 on `pxie1` throughout every experiment to detect whether anyone else is using it.
+
+- For fair comparison, every GPU used in an experiment must be 100% available and exclusive (never shared with other users or other tasks).
+
+- Direct replies to the user in conversations for this project must be within 100 words.
+
+- Never use hyphenated or underscored internal labels (such as pod, job, or cell identifiers) in conversation replies; use plain human-readable names.
+
+- Never leave an acquired GPU idle; enforce automatic stall detection to advance to the next task or release the GPU.
 
 - Runs must be real executions rather than replays, unless explicitly explained.
 
@@ -21,6 +33,8 @@
 - Default value for `packaging_eligible` in Scheduler is `True`
 
 - Changes made in submodules of this repo should be seperately pushed to their corresponding repos
+
+- Always push to the `main` branch.
 
 - Target Metric for entire repo: Area of the Metic-Time Graph; Final Metric
 

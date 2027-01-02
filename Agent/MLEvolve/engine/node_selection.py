@@ -41,8 +41,9 @@ def select(agent, node: SearchNode):
     """UCT selection: recurse from node, return node to expand (root lock for drafts)."""
     def _best_child(n: SearchNode) -> SearchNode:
         C = _compute_exploration_constant(agent)
+        children = tuple(n.children)
         if agent.is_root(n):
-            filtered_children = [child for child in n.children if not child.lock]
+            filtered_children = [child for child in children if not child.lock]
             selected_node = n
             if len(filtered_children) > 0:
                 selected_node = max(filtered_children,
@@ -51,14 +52,21 @@ def select(agent, node: SearchNode):
                 selected_node.lock = True
             return selected_node
         else:
-            return max(n.children, key=lambda child: child.uct_value(exploration_constant=C))
+            if not children:
+                return n
+            return max(children, key=lambda child: child.uct_value(exploration_constant=C))
 
     while node and not node.is_terminal:
         if not node.reached_child_limit(scfg=agent.scfg):
-            if node.is_buggy and node.is_debug_success is True:
-                node = _best_child(node)
-            elif node.continue_improve and len(node.children) > 0:
-                node = _best_child(node)
+            if (
+                (node.is_buggy and node.is_debug_success is True and len(node.children) > 0)
+                or (node.continue_improve and len(node.children) > 0)
+            ):
+                next_node = _best_child(node)
+                if next_node.id == node.id:
+                    logger.info(f"[select] → node {node.id} (method=expand)")
+                    return node
+                node = next_node
             else:
                 logger.info(f"[select] → node {node.id} (method=expand)")
                 return node

@@ -3,6 +3,7 @@ Contains functions to manually generate a textual preview of some common file ty
 """
 
 import json
+import os
 from pathlib import Path
 
 import humanize
@@ -16,33 +17,65 @@ code_files = {".py", ".sh", ".yaml", ".yml", ".md", ".html", ".xml", ".log", ".r
 plaintext_files = {".txt", ".csv", ".json", ".tsv"} | code_files
 
 
+_FAST_BINARY_EXTS = {
+    ".npy", ".npz", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp",
+    ".wav", ".flac", ".mp3", ".ogg", ".m4a", ".dcm", ".nii", ".parquet", ".feather",
+    ".pt", ".pth", ".ckpt", ".safetensors", ".bin", ".h5", ".hdf5", ".pkl", ".pickle",
+}
+
 def get_file_len_size(f: Path) -> tuple[int, str]:
     """
     Calculate the size of a file (#lines for plaintext files, otherwise #bytes)
     Also returns a human-readable string representation of the size.
     """
-    if f.suffix in plaintext_files:
-        num_lines = sum(1 for _ in open(f))
-        return num_lines, f"{num_lines} lines"
-    else:
+    try:
+        if f.suffix in plaintext_files:
+            with open(f) as handle:
+                num_lines = sum(1 for _ in handle)
+            return num_lines, f"{num_lines} lines"
         s = f.stat().st_size
         return s, humanize.naturalsize(s)
+    except OSError:
+        return 0, "unavailable"
 
 
 def file_tree(path: Path, depth=0,max_dirs=20) -> str:
     """Generate a tree structure of files in a directory"""
     result = []
-    files = [p for p in Path(path).iterdir() if not p.is_dir()]
-    dirs = [p for p in Path(path).iterdir() if p.is_dir()]
+    files = []
+    dirs = []
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                name = entry.name
+                if name.endswith(".tmp") or name == "scheduler_runtime":
+                    continue
+                if os.path.splitext(name)[1].lower() in _FAST_BINARY_EXTS:
+                    files.append((name, entry.path))
+                    continue
+                try:
+                    if entry.is_symlink() and not os.path.exists(entry.path):
+                        continue
+                    is_dir = entry.is_dir(follow_symlinks=True)
+                except OSError:
+                    continue
+                if is_dir:
+                    dirs.append((name, entry.path))
+                else:
+                    files.append((name, entry.path))
+    except OSError:
+        return ""
     max_n = 4 if len(files) > 30 else 8
-    for p in sorted(files)[:max_n]:
-        result.append(f"{' '*depth*4}{p.name} ({get_file_len_size(p)[1]})")
+    files.sort(key=lambda item: item[0])
+    dirs.sort(key=lambda item: item[0])
+    for name, fpath in files[:max_n]:
+        result.append(f"{' '*depth*4}{name} ({get_file_len_size(Path(fpath))[1]})")
     if len(files) > max_n:
         result.append(f"{' '*depth*4}... and {len(files)-max_n} other files")
 
-    for p in sorted(dirs)[:max_dirs]:
-        result.append(f"{' ' * depth * 4}{p.name}/")
-        result.append(file_tree(p, depth + 1, max_dirs))
+    for name, dpath in dirs[:max_dirs]:
+        result.append(f"{' ' * depth * 4}{name}/")
+        result.append(file_tree(Path(dpath), depth + 1, max_dirs))
 
     if len(dirs) > max_dirs:
         result.append(f"{' ' * depth * 4}... and {len(dirs) - max_dirs} other subfolders")
@@ -52,11 +85,37 @@ def file_tree(path: Path, depth=0,max_dirs=20) -> str:
 
 def _walk(path: Path):
     """Recursively walk a directory (analogous to os.walk but for pathlib.Path)"""
-    for p in sorted(Path(path).iterdir()):
-        if p.is_dir():
-            yield from _walk(p)
+    detail_suffixes = {".csv", ".json"} | plaintext_files
+    entries = []
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                name = entry.name
+                if name.endswith(".tmp") or name == "scheduler_runtime":
+                    continue
+                ext = os.path.splitext(name)[1].lower()
+                if ext in _FAST_BINARY_EXTS:
+                    continue
+                try:
+                    if entry.is_symlink() and not os.path.exists(entry.path):
+                        continue
+                    is_dir = entry.is_dir(follow_symlinks=True)
+                except OSError:
+                    continue
+                if is_dir:
+                    entries.append((name, entry.path, True))
+                else:
+                    ext = os.path.splitext(name)[1].lower()
+                    if ext in detail_suffixes:
+                        entries.append((name, entry.path, False))
+    except OSError:
+        return
+    entries.sort(key=lambda item: item[0])
+    for _, epath, is_dir in entries:
+        if is_dir:
+            yield from _walk(Path(epath))
             continue
-        yield p
+        yield Path(epath)
 
 
 def preview_csv(p: Path, file_name: str, simple=True) -> str:

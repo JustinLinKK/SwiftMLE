@@ -944,9 +944,15 @@ The memory of previous solutions used to improve performance is provided below:
         logger.info(f"[select] Processing node: {node.id}")
         while node and not node.is_terminal:
             if not node.is_fully_expanded_with_expected(scfg=self.scfg):
-                if node.is_buggy and node.is_debug_success is True:
+                has_evaluated_child = any(
+                    child.step is not None
+                    and child.is_buggy is not None
+                    and not child.lock
+                    for child in node.children
+                )
+                if node.is_buggy and node.is_debug_success is True and has_evaluated_child:
                     node = self.uct_select(node)
-                elif node.continue_improve and len(node.children)>0:
+                elif node.continue_improve and has_evaluated_child:
                     node = self.uct_select(node)
                 else:
                     logger.info(f"Node {node.id} is not fully expanded, expanding")
